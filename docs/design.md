@@ -398,6 +398,10 @@ Stores immutable content-addressed objects:
 
 The content store answers: "What bytes and tree structure existed?"
 
+Bulk imports into a local SQLite store keep small compressed blobs inline with
+their metadata. Larger blobs use the object directory. Both use the same content
+IDs and are preserved by backup, restore, and storage migration.
+
 ### 2. Metadata Store
 
 Stores named objects and indexes:
@@ -2477,6 +2481,9 @@ On import, Tri should map:
 - Git authors to actor references when possible
 
 Imported Git history can be preserved without making commits the authoring primitive.
+For a pinned commit, Tri checks the streamed Git tree and blob IDs before
+publishing its own snapshot. The tree-list and blob-read importer handles
+exports that cannot be verified through the streamed format.
 
 ### Export
 

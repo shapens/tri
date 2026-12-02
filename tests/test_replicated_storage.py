@@ -40,6 +40,19 @@ S3_URL = os.environ.get("TRI_TEST_S3_URL", "")
 STORAGE_ENV = ("TRI_DATABASE_URL", "TRI_DATABASE_SCHEMA", "TRI_OBJECT_STORE", "TRI_REMOTE", "TRI_ACTOR", "TRI_NODE_ID")
 
 
+class SqliteSchemaTests(unittest.TestCase):
+    def test_failed_migration_rolls_back_schema_creation(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        with mock.patch.object(cli.Store, "migrate_db", side_effect=sqlite3.OperationalError("migration failed")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "migration failed"):
+                cli.sqlite_schema(conn)
+        self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE name = 'projects'").fetchall(), [])
+
+        cli.sqlite_schema(conn)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM projects").fetchone(), (0,))
+
+
 class TranslationTests(unittest.TestCase):
     def test_parameters_become_numbered_outside_string_literals(self) -> None:
         self.assertEqual(pgstore.translate("SELECT * FROM t WHERE a = ? AND b = '?' AND c = ?"), "SELECT * FROM t WHERE a = $1 AND b = '?' AND c = $2")
@@ -323,6 +336,14 @@ class MultiNodeTests(unittest.TestCase):
 
     def test_sqlite_store_migrates_to_shared_storage(self) -> None:
         single = {"TRI_HOME": str(self.root / "single"), "TRI_AUTO_REAP": "0"}
+        for index in range(64):
+            (self.repo / "src" / f"file-{index}.txt").write_text(f"inline source {index}\n")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Tri", "-c", "user.email=tri@example.com", "commit", "-qm", "add small blobs"],
+            cwd=self.repo, check=True,
+        )
         self.tri(single, "import", str(self.repo), "--name", "app", "--target", "main")
         ws = self.tri(single, "workspace", "create", "app", "--from", "main")["data"]["id"]
         self.tri(single, "files", "write", ws, "src/app.py", "--text", "migrated\n")
@@ -333,6 +354,10 @@ class MultiNodeTests(unittest.TestCase):
         self.assertGreater(migrated["tables"]["blobs"], 0)
         self.assertGreater(migrated["objects"]["blobs"], 0)
         self.assertEqual(self.tri("fresh-node", "files", "read", ws, "src/app.py")["data"]["text"], "migrated\n")
+        self.assertEqual(self.tri("fresh-node", "files", "read", ws, "src/file-63.txt")["data"]["text"], "inline source 63\n")
+        backup = self.root / "migrated-backup"
+        self.tri("fresh-node", "backup", "create", str(backup))
+        self.assertTrue(self.tri("fresh-node", "backup", "verify", str(backup), "--deep")["data"]["ok"])
         self.assertEqual(migrated["objects"]["secrets"], 1)
         with mock.patch.dict(os.environ, self.node_env("fresh-node")):
             store = cli.Store()

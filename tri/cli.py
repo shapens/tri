@@ -23,6 +23,8 @@ import threading
 import time
 import uuid
 import zlib
+from collections import deque
+from concurrent.futures import Executor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator
@@ -44,13 +46,17 @@ from tri.materialize import (
     Materialization,
     MaterializeError,
     Materializer,
+    clone_dir,
     clone_dir_supported,
     clone_file,
+    compact_apfs_environment,
     load_materialization,
     make_tree_writable,
+    prepare_writable_environment,
     probe_clone,
     remove_tree,
     stat_key,
+    update_tree_modes,
 )
 
 
@@ -518,6 +524,31 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def pack_blob(data: bytes) -> bytes:
+    compressed = zlib.compress(data)
+    return COMPRESSED_BLOB_MAGIC + compressed if len(compressed) + len(COMPRESSED_BLOB_MAGIC) < len(data) else data
+
+
+def inline_import_blob(data: bytes) -> str | None:
+    packed = pack_blob(data) if len(data) <= 64 * 1024 else data
+    return base64.b64encode(packed).decode("ascii") if len(packed) <= 1024 else None
+
+
+def write_blob_file(path: Path, data: bytes) -> bytes:
+    stored = pack_blob(data)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp.write_bytes(stored)
+    os.replace(tmp, path)
+    return stored
+
+
+def unpack_blob(data: bytes, digest: str) -> bytes:
+    # Older writers could store uncompressed bytes that start with the marker.
+    if data.startswith(COMPRESSED_BLOB_MAGIC) and sha256(data) != digest:
+        return zlib.decompress(data[len(COMPRESSED_BLOB_MAGIC) :])
+    return data
+
+
 def dumps(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
@@ -628,6 +659,12 @@ _SQLITE_SCHEMA_READY: set[Path] = set()
 def store_schema_fingerprint() -> str:
     """Changes whenever the schema DDL or the migrations change."""
     if not _SCHEMA_FINGERPRINT:
+        try:
+            from tri._sqlite_bootstrap import FINGERPRINT
+        except ImportError:
+            pass
+        else:
+            return FINGERPRINT
         import inspect
 
         source = inspect.getsource(Store.init_db) + inspect.getsource(Store.migrate_db)
@@ -651,6 +688,8 @@ class Store:
         self.lock_path = self.home / "tri.sqlite3.lock"
         self.lock_file: Any | None = None
         self._blob_cache: dict[str, bytes] = {}
+        self.imported_checkouts: dict[str, Path] = {}
+        self.installer_checkouts: dict[str, tuple[str, Path, contextlib.ExitStack]] = {}
         self._tree_cache: dict[str, dict[str, dict[str, Any]]] = {}
         self.home.mkdir(parents=True, exist_ok=True)
         self.object_store: ObjectStore | None = object_store_from_env()
@@ -702,6 +741,40 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.set_journal()
 
+    def _seed_empty_db(self) -> bool:
+        """Publish a generated, empty SQLite database under the existing admin lock."""
+        try:
+            from tri._sqlite_bootstrap import IMAGE_B85, RAW_SIZE, SHA256
+        except ImportError:
+            return False
+        try:
+            raw = zlib.decompress(base64.b85decode(IMAGE_B85))
+        except (ValueError, zlib.error):
+            return False
+        if len(raw) != RAW_SIZE or hashlib.sha256(raw).hexdigest() != SHA256:
+            return False
+        staging = self.db_path.with_suffix(".bootstrapping")
+        try:
+            staging.unlink(missing_ok=True)
+            with staging.open("xb") as file:
+                file.write(raw)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(staging, self.db_path)
+            if hasattr(os, "O_DIRECTORY"):
+                descriptor = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+        except OSError:
+            # Let SQLite create or initialize the store through its regular path.
+            return False
+        finally:
+            with contextlib.suppress(OSError):
+                staging.unlink(missing_ok=True)
+        return True
+
     def _open_db(self, pack_on_close: bool | None) -> None:
         self.pack_on_close = self._resolve_pack_on_close(pack_on_close)
         if not self.db_path.exists() and self.packed_db_path.exists():
@@ -711,6 +784,11 @@ class Store:
         self.artifacts.mkdir(parents=True, exist_ok=True)
         self.runs.mkdir(parents=True, exist_ok=True)
         self.secrets.mkdir(parents=True, exist_ok=True)
+        if (new_db and self.object_store is None and os.environ.get("TRI_SQLITE_PAGE_SIZE", "512") == "512"
+                and self._seed_empty_db()):
+            self._open_db_fast(pack_on_close)
+            _SQLITE_SCHEMA_READY.add(self.db_path)
+            return
         self.conn = sqlite3.connect(self.db_path, timeout=30, isolation_level="IMMEDIATE")
         self.conn.row_factory = sqlite3.Row
         if new_db:
@@ -822,7 +900,7 @@ class Store:
 
     def init_db(self) -> None:
         self.set_journal()
-        self.conn.executescript(
+        script = (
             """
             CREATE TABLE IF NOT EXISTS projects (
               id TEXT PRIMARY KEY,
@@ -1275,10 +1353,37 @@ class Store:
             );
             """
         )
-        self.migrate_db()
-        self.conn.commit()
+        if getattr(self, "backend", None) == "sqlite" and self.object_store is None:
+            # Fresh local rows already derive their primary key from the full digest.
+            # The primary key and this constraint enforce the same duplicate rule.
+            source_columns = """            CREATE TABLE IF NOT EXISTS blobs (
+              id TEXT PRIMARY KEY,
+              hash TEXT UNIQUE NOT NULL,
+              size INTEGER NOT NULL,
+              object_path TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            );"""
+            compact_columns = """            CREATE TABLE IF NOT EXISTS blobs (
+              id TEXT PRIMARY KEY NOT NULL,
+              hash TEXT NOT NULL,
+              size INTEGER NOT NULL,
+              object_path TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              CHECK (length(hash) = 64 AND id = 'blob_' || substr(hash, 1, 16))
+            );"""
+            script = script.replace(source_columns, compact_columns, 1)
+        # SQLite's executescript commits any previous transaction. Start the
+        # schema transaction in the script so DDL and migrations commit together.
+        if isinstance(self.conn, sqlite3.Connection):
+            script = "BEGIN IMMEDIATE;\n" + script
+        with self.conn:
+            self.conn.executescript(script)
+            self.migrate_db()
 
     def migrate_db(self) -> None:
+        blob_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(blobs)").fetchall()}
+        if "inline_data" not in blob_columns:
+            self.conn.execute("ALTER TABLE blobs ADD COLUMN inline_data TEXT")
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(changesets)").fetchall()}
         if "workspace_id" not in columns:
             self.conn.execute("ALTER TABLE changesets ADD COLUMN workspace_id TEXT")
@@ -1377,40 +1482,68 @@ class Store:
         os.replace(tmp, self.db_path)
 
     def pack_db(self) -> None:
-        if not self.db_path.exists():
+        try:
+            size = self.db_path.stat().st_size
+        except FileNotFoundError:
             return
-        raw = self.db_path.read_bytes()
-        if self.pack_db_max_bytes is not None and len(raw) > self.pack_db_max_bytes:
-            if self.packed_db_path.exists():
-                self.packed_db_path.unlink()
+        if self.pack_db_max_bytes is not None and size > self.pack_db_max_bytes:
+            self.packed_db_path.unlink(missing_ok=True)
             return
-        packed = PACKED_DB_MAGIC + zlib.compress(raw, level=1)
-        if len(packed) >= len(raw):
-            if self.packed_db_path.exists():
-                self.packed_db_path.unlink()
-            return
-        tmp = self.packed_db_path.with_name(f"{self.packed_db_path.name}.tmp")
-        tmp.write_bytes(packed)
-        os.replace(tmp, self.packed_db_path)
+        wal = Path(f"{self.db_path}-wal")
+        shm = Path(f"{self.db_path}-shm")
+        with contextlib.ExitStack() as cleanup:
+            if wal.exists() or shm.exists():
+                # Some SQLite builds keep the WAL after the last close. Ask
+                # SQLite to checkpoint it only if we can get an exclusive lock.
+                try:
+                    connection = cleanup.enter_context(contextlib.closing(sqlite3.connect(self.db_path, timeout=0)))
+                    connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.commit()
+                    checkpoint = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                except sqlite3.Error:
+                    return
+                if checkpoint is None or checkpoint[0] != 0:
+                    return
+            for sidecar in (wal, Path(f"{self.db_path}-journal")):
+                with contextlib.suppress(FileNotFoundError):
+                    if sidecar.stat().st_size:
+                        return
+            raw = self.db_path.read_bytes()
+            packed = PACKED_DB_MAGIC + zlib.compress(raw, level=1)
+            if len(packed) >= len(raw):
+                self.packed_db_path.unlink(missing_ok=True)
+                return
+            tmp = self.packed_db_path.with_name(f"{self.packed_db_path.name}.tmp")
+            if os.name == "posix":
+                # Keep the SQLite file until the replacement and its name are durable.
+                parent_fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with tmp.open("wb") as file:
+                        file.write(packed)
+                        file.flush()
+                        os.fsync(file.fileno())
+                    os.replace(tmp, self.packed_db_path)
+                    os.fsync(parent_fd)
+                finally:
+                    os.close(parent_fd)
+                    tmp.unlink(missing_ok=True)
+            else:
+                tmp.write_bytes(packed)
+                os.replace(tmp, self.packed_db_path)
         try:
             self.db_path.unlink()
         except FileNotFoundError:
             pass
         _SQLITE_SCHEMA_READY.discard(self.db_path)
-        for suffix in ("-journal", "-wal", "-shm"):
-            sidecar = Path(f"{self.db_path}{suffix}")
-            if sidecar.exists():
-                sidecar.unlink()
 
     def close(self) -> None:
+        for _, _, cleanup in self.installer_checkouts.values():
+            cleanup.close()
+        self.installer_checkouts.clear()
         if self.backend == "postgres":
             pgstore.release(self.conn)
             return
-        if self.pack_on_close:
-            try:
-                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.Error:
-                pass
         self.conn.close()
         if self.pack_on_close and self.lock_file is not None:
             try:
@@ -1440,49 +1573,121 @@ class Store:
     def rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         return list(self.conn.execute(sql, params).fetchall())
 
-    def put_blob(self, data: bytes) -> dict[str, Any]:
+    def put_blob(
+        self, data: bytes, *, queue_local_write: Callable[[Path, bytes], None] | None = None,
+        inline_data: str | None = None,
+    ) -> dict[str, Any]:
         digest = sha256(data)
         blob_id = f"blob_{digest[:16]}"
         object_path = self.blobs / digest[:2] / digest
-        object_path.parent.mkdir(parents=True, exist_ok=True)
         # Touch the row first: the write lock it takes keeps GC from purging this
         # blob between our existence check and the commit that references it.
         now = utcnow()
         inserted = self.conn.execute(
             """
-            INSERT OR IGNORE INTO blobs (id, hash, size, object_path, created_at, last_referenced_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT OR IGNORE INTO blobs (id, hash, size, object_path, created_at, last_referenced_at, inline_data)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (blob_id, digest, len(data), "", now, now),
+            (blob_id, digest, len(data), "", now, now, inline_data),
         ).rowcount
         was_purged = False
         if not inserted:
-            row = self.conn.execute("SELECT purged_at FROM blobs WHERE id = ?", (blob_id,)).fetchone()
+            row = self.conn.execute("SELECT purged_at, inline_data FROM blobs WHERE id = ?", (blob_id,)).fetchone()
             was_purged = bool(row and row["purged_at"])
+            if not was_purged:
+                inline_data = row["inline_data"]
             self.conn.execute("UPDATE blobs SET last_referenced_at = ?, purged_at = NULL WHERE id = ?", (now, blob_id))
+            if was_purged and inline_data is not None:
+                self.conn.execute("UPDATE blobs SET inline_data = ? WHERE id = ?", (inline_data, blob_id))
         stored: bytes | None = None
-        if was_purged or not object_path.exists():
-            compressed = zlib.compress(data)
-            stored = COMPRESSED_BLOB_MAGIC + compressed if len(compressed) + len(COMPRESSED_BLOB_MAGIC) < len(data) else data
-            tmp = object_path.with_name(f".{object_path.name}.{uuid.uuid4().hex}.tmp")
-            tmp.write_bytes(stored)
-            os.replace(tmp, object_path)
+        if inline_data is None and (was_purged or not object_path.exists()):
+            object_path.parent.mkdir(parents=True, exist_ok=True)
+            if queue_local_write is not None:
+                queue_local_write(object_path, data)
+            else:
+                stored = write_blob_file(object_path, data)
         if self.object_store is not None and (inserted or was_purged):
             # Uploaded inside the transaction that commits the row, so a
             # committed blob row always has its content in shared storage.
             self.share_object(f"blobs/{digest}", stored if stored is not None else object_path.read_bytes())
-        self._blob_cache[blob_id] = data
+        if queue_local_write is None:
+            self._blob_cache[blob_id] = data
         return {"id": blob_id, "hash": digest, "size": len(data), "object_path": str(object_path)}
+
+    def _publish_prepared_inline_import(
+        self, blobs: dict[str, bytes], prepared: dict[str, tuple[str, str | None]],
+    ) -> dict[str, dict[str, Any]] | None:
+        """Publish verified first-project data in the surrounding SQLite transaction."""
+        now = utcnow()
+        rows = {}
+        imported = {}
+        for oid, data in blobs.items():
+            digest, inline = prepared[oid]
+            if inline is None:
+                return None
+            blob_id = f"blob_{digest[:16]}"
+            if blob_id in rows and rows[blob_id][1] != digest:
+                return None
+            size = len(data)
+            rows[blob_id] = (blob_id, digest, size, "", now, now, inline)
+            imported[oid] = {"id": blob_id, "hash": digest, "size": size, "object_path": str(self.blobs / digest[:2] / digest)}
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+        # Another import may have written while the Git reader prepared bytes.
+        if self.row("SELECT 1 FROM blobs LIMIT 1", ()) is not None:
+            return None
+        self.conn.executemany(
+            "INSERT INTO blobs (id, hash, size, object_path, created_at, last_referenced_at, inline_data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (rows[blob_id] for blob_id in sorted(rows)),
+        )
+        self._blob_cache.update((entry["id"], blobs[oid]) for oid, entry in imported.items())
+        return imported
+
+    def put_import_blobs(
+        self, blobs: dict[str, bytes], *, prepared: dict[str, tuple[str, str | None]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if self.backend != "sqlite" or self.object_store is not None or len(blobs) < 64:
+            return {oid: self.put_blob(data) for oid, data in blobs.items()}
+
+        if prepared is not None:
+            imported = self._publish_prepared_inline_import(blobs, prepared)
+            if imported is not None:
+                return imported
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Keep row mutations on the command thread. Local object files must all
+        # be published before the import can commit snapshot metadata.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pending = deque()
+
+            def queue(path: Path, data: bytes) -> None:
+                pending.append(pool.submit(write_blob_file, path, data))
+                if len(pending) >= 16:
+                    pending.popleft().result()
+
+            imported = {}
+            for oid, data in blobs.items():
+                inline = inline_import_blob(data) if prepared is None else prepared[oid][1]
+                imported[oid] = self.put_blob(data, queue_local_write=queue, inline_data=inline)
+            for future in pending:
+                future.result()
+        self._blob_cache.update((entry["id"], blobs[oid]) for oid, entry in imported.items())
+        return imported
 
     def read_blob(self, blob_id: str) -> bytes:
         cached = self._blob_cache.get(blob_id)
         if cached is not None:
             return cached
-        row = self.row("SELECT hash, object_path, purged_at FROM blobs WHERE id = ?", (blob_id,))
+        row = self.row("SELECT hash, object_path, purged_at, inline_data FROM blobs WHERE id = ?", (blob_id,))
         if row is None:
             raise TriError("path_not_found", "Blob not found.", object=blob_id)
         if row["purged_at"]:
             raise TriError("content_purged", "Blob content was removed by garbage collection.", object=blob_id, purged_at=row["purged_at"])
+        if row["inline_data"] is not None:
+            data = unpack_blob(base64.b64decode(row["inline_data"], validate=True), row["hash"])
+            self._blob_cache[blob_id] = data
+            return data
         stored_path = row["object_path"]
         path = Path(stored_path) if stored_path else self.blobs / row["hash"][:2] / row["hash"]
         if stored_path and not path.is_absolute():
@@ -1494,8 +1699,7 @@ class Store:
             if shared is None:
                 raise TriError("path_not_found", "Blob content file is missing from the object store.", object=blob_id) from None
             data = shared
-        if data.startswith(COMPRESSED_BLOB_MAGIC):
-            data = zlib.decompress(data[len(COMPRESSED_BLOB_MAGIC) :])
+        data = unpack_blob(data, row["hash"])
         self._blob_cache[blob_id] = data
         return data
 
@@ -2946,6 +3150,52 @@ def require_no_server_paths(args: argparse.Namespace, *, actor: str) -> None:
         )
 
 
+def can_prepare_batch_checkouts(store: Store) -> bool:
+    return (
+        store.backend == "sqlite" and store.object_store is None and clone_dir_supported()
+        and os.environ.get("TRI_MATERIALIZE_BACKEND", "auto").lower() != "copy"
+    )
+
+
+def batch_checkout_projects(commands: list[Any]) -> tuple[set[str], set[str]]:
+    """Find ordinary mounts and the environment installers they request."""
+    workspace_projects: dict[str, str] = {}
+    projects: set[str] = set()
+    recipes: set[str] = set()
+    installers: set[str] = set()
+    for item in commands:
+        if not isinstance(item, dict):
+            continue
+        argv = item.get("argv")
+        if argv is None:
+            argv = item.get("command")
+        if not isinstance(argv, list):
+            continue
+        if argv[:1] == ["tri"]:
+            argv = argv[1:]
+        if len(argv) < 3 or not isinstance(argv[2], str):
+            continue
+        if argv[:2] == ["env", "define"]:
+            recipes.add(argv[2])
+        if argv[:2] == ["workspace", "create"] and isinstance(item.get("as"), str):
+            workspace_projects[item["as"]] = argv[2]
+        if argv[:2] == ["workspace", "mount"] and not any(
+            isinstance(arg, str) and arg.partition("=")[0] in ("--virtual", "--paths") for arg in argv[3:]
+        ):
+            ref = BATCH_PLACEHOLDER_RE.fullmatch(argv[2])
+            if ref is not None:
+                alias, _, field = ref[1].partition(".")
+                if field == "data.id" and alias in workspace_projects:
+                    project = workspace_projects[alias]
+                    projects.add(project)
+                    if project in recipes and not any(
+                        isinstance(arg, str) and arg.partition("=")[0] in ("--no-env", "--env-link")
+                        for arg in argv[3:]
+                    ):
+                        installers.add(project)
+    return projects, installers
+
+
 def run_batch_payload(
     store: Store,
     payload: dict[str, Any],
@@ -2954,6 +3204,7 @@ def run_batch_payload(
     start: float | None = None,
     pinned_actor: str | None = None,
     server_paths_allowed: bool = True,
+    prepare_checkouts: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     commands = payload.get("commands")
     if commands is None:
@@ -2971,6 +3222,7 @@ def run_batch_payload(
 
     bindings: dict[str, Any] = {}
     results: list[dict[str, Any]] = []
+    checkout_projects, installer_projects = batch_checkout_projects(commands) if prepare_checkouts else (None, None)
     for index, item in enumerate(commands):
         if not isinstance(item, dict):
             raise TriError("invalid_command", "Batch command entries must be objects.", index=index)
@@ -3000,7 +3252,10 @@ def run_batch_payload(
         if pinned_actor is not None and item_actor and item_actor != pinned_actor:
             raise_actor_mismatch(item_actor, pinned_actor)
         command_started = time.perf_counter()
-        output, status = execute_argv(argv, actor=item_actor or default_actor, start=time.time(), store=store, pinned_actor=pinned_actor, server_paths_allowed=server_paths_allowed)
+        output, status = execute_argv(
+            argv, actor=item_actor or default_actor, start=time.time(), store=store, pinned_actor=pinned_actor,
+            server_paths_allowed=server_paths_allowed, checkout_projects=checkout_projects, installer_projects=installer_projects,
+        )
         wall_ms = round((time.perf_counter() - command_started) * 1000, 3)
         alias = item.get("as")
         if alias is not None and not isinstance(alias, str):
@@ -3174,11 +3429,29 @@ def git_author_metadata(repo: Path, ref: str) -> dict[str, Any]:
     return {"name": name, "email": email, "date": date, "actor": actor_ref_from_git_author(name, email)}
 
 
+def git_import_metadata(repo: Path, ref: str) -> dict[str, Any]:
+    raw = run_git(repo, ["show", "-s", "--format=%H%x00%T%x00%an%x00%ae%x00%aI", ref], text=True)
+    parts = raw.rstrip("\n").split("\0")
+    if len(parts) == 5 and all(re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", part) for part in parts[:2]):
+        commit, tree, name, email, date = parts
+        return {
+            "git_commit": commit,
+            "git_tree": tree,
+            "git_author": {"name": name or None, "email": email or None, "date": date or None, "actor": actor_ref_from_git_author(name, email)},
+        }
+    # Non-commit refs and annotated-tag output keep the existing import rules.
+    return {
+        "git_commit": run_git(repo, ["rev-parse", ref], text=True).strip(),
+        "git_tree": run_git(repo, ["rev-parse", f"{ref}^{{tree}}"], text=True).strip(),
+        "git_author": git_author_metadata(repo, ref),
+    }
+
+
 def git_cat_file_batch(repo: Path, object_ids: list[str]) -> dict[str, bytes]:
     if not object_ids:
         return {}
     result = subprocess.run(
-        ["git", "-C", str(repo), "cat-file", "--batch"],
+        ["git", "-C", str(repo), "cat-file", "--batch", "--buffer"],
         input=("\n".join(object_ids) + "\n").encode(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -3217,24 +3490,63 @@ def git_cat_file_batch(repo: Path, object_ids: list[str]) -> dict[str, bytes]:
     return blobs
 
 
-def build_entries_from_git(store: Store, repo: Path, ref: str) -> dict[str, dict[str, Any]]:
-    raw = run_git(repo, ["ls-tree", "-r", "-z", "--full-tree", ref])
-    assert isinstance(raw, bytes)
-    records: list[tuple[str, str, str]] = []
+def build_entries_from_git(
+    store: Store, repo: Path, ref: str, *, parallel: bool = False, expected_tree: str | None = None,
+    checkout_stage: Any = None,
+) -> dict[str, dict[str, Any]]:
+    exported = None
+    prepared: dict[str, tuple[str, str | None]] | None = None
+    if expected_tree is not None:
+        from tri.gitimport import read_git_tree
+
+        visit_blob = None
+        if (parallel and store.backend == "sqlite" and store.object_store is None
+                and store.row("SELECT 1 FROM blobs LIMIT 1", ()) is None):
+            prepared = {}
+            # Small imports use the ordinary writer. Prepare the inline rows
+            # while Git produces the rest of a larger first import.
+            pending: dict[str, bytes] = {}
+
+            def visit_blob(oid: str, data: bytes) -> None:
+                if prepared or len(pending) >= 63:
+                    assert prepared is not None
+                    if pending:
+                        prepared.update((old_oid, (sha256(blob), inline_import_blob(blob))) for old_oid, blob in pending.items())
+                        if checkout_stage is not None:
+                            for old_oid, blob in pending.items():
+                                checkout_stage.add_blob(old_oid, blob, prepared[old_oid], COMPRESSED_BLOB_MAGIC)
+                        pending.clear()
+                    prepared[oid] = sha256(data), inline_import_blob(data)
+                    if checkout_stage is not None:
+                        checkout_stage.add_blob(oid, data, prepared[oid], COMPRESSED_BLOB_MAGIC)
+                else:
+                    pending[oid] = data
+
+        exported = read_git_tree(repo, ref, expected_tree, visit_blob=visit_blob)
+        if exported is None and checkout_stage is not None:
+            checkout_stage.abort()
+        if exported is None or not prepared:
+            prepared = None
+    if exported is None:
+        raw = run_git(repo, ["ls-tree", "-r", "-z", "--full-tree", ref])
+        assert isinstance(raw, bytes)
+        records = []
+        for record in raw.split(b"\0"):
+            if not record:
+                continue
+            header, path_bytes = record.split(b"\t", 1)
+            mode, kind, oid = header.decode().split(" ")
+            if kind == "blob":
+                records.append((path_bytes.decode(), mode, oid))
+        blobs = git_cat_file_batch(repo, list(dict.fromkeys(oid for _, _, oid in records)))
+    else:
+        records, blobs = exported
+    records = [(normalize_path(path), mode, oid) for path, mode, oid in records]
     entries: dict[str, dict[str, Any]] = {}
-    for record in raw.split(b"\0"):
-        if not record:
-            continue
-        header, path_bytes = record.split(b"\t", 1)
-        mode, kind, oid = header.decode().split(" ")
-        if kind != "blob":
-            continue
-        path = normalize_path(path_bytes.decode())
-        records.append((path, mode, oid))
-    blobs = git_cat_file_batch(repo, [oid for _, _, oid in records])
+    imported = store.put_import_blobs(blobs, prepared=prepared) if parallel else {oid: store.put_blob(data) for oid, data in blobs.items()}
     for path, mode, oid in records:
         content = blobs[oid]
-        blob = store.put_blob(content)
+        blob = imported[oid]
         entry = {
             "blob": blob["id"],
             "hash": blob["hash"],
@@ -3300,43 +3612,6 @@ def filter_ignored_entries(entries: dict[str, dict[str, Any]], ignored_patterns:
     return {path: entry for path, entry in entries.items() if not path_matches_hidden(path, ignored_patterns)}
 
 
-def make_materialization_writable(root: Path) -> None:
-    if not root.exists():
-        return
-    for path in sorted(root.rglob("*"), reverse=True):
-        try:
-            if path.is_symlink():
-                continue
-            path.chmod(0o700 if path.is_dir() else 0o600)
-        except OSError:
-            pass
-    try:
-        root.chmod(0o700)
-    except OSError:
-        pass
-
-
-def materialize_tree(store: Store, entries: dict[str, dict[str, Any]], root: Path) -> None:
-    if root.is_symlink():
-        raise TriError("path_escaped_mount", "Materialized workspace path cannot be a symlink.", object=str(root))
-    if root.exists():
-        make_materialization_writable(root)
-        shutil.rmtree(root)
-    root.mkdir(parents=True, exist_ok=True)
-    for path, entry in entries.items():
-        dest = root / path
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if entry.get("mode") == "120000":
-            target = entry.get("symlink_target")
-            if not isinstance(target, str):
-                target = store.read_blob(entry["blob"]).decode(errors="replace")
-            if symlink_target_escapes(root, dest, target):
-                raise TriError("path_escaped_mount", "Stored symlink target escapes the materialized workspace root.", object=path, target=target)
-            dest.symlink_to(target)
-            continue
-        dest.write_bytes(store.read_blob(entry["blob"]))
-
-
 def tri_error_from_materialize(exc: MaterializeError) -> TriError:
     return TriError(exc.code, exc.message, **exc.fields)
 
@@ -3389,13 +3664,35 @@ def materialize_entries(
     base_snapshot: str | None = None,
     attachments: list[Attachment] | tuple[Attachment, ...] = (),
     backend: str | None = None,
+    capture_baseline: bool = True,
+    mount_actor: str | None = None,
 ) -> Materialization:
     require_checkout_paths(entries)
     base = snapshot_base(store, base_snapshot)
     if base is not None and path_collision(base[1]) is not None:
         base = None
+    materializer = store.materializer
+    donor = store.imported_checkouts.get(base_snapshot) if base_snapshot else None
+    if (
+        donor is None and base is not None and mount_actor is not None
+        and store.backend == "sqlite" and store.object_store is None and clone_dir_supported()
+        and (backend or os.environ.get("TRI_MATERIALIZE_BACKEND", "auto")).lower() != "copy"
+        and not (materializer.bases / base[0]).is_dir()
+    ):
+        # The importer can seed a disposable cache across invocations. The
+        # materializer verifies each cloned file against the stored snapshot.
+        row = store.row("SELECT source, created_by, metadata_json FROM snapshots WHERE id = ?", (base_snapshot,))
+        if row is not None and row["source"] == "imported" and row["created_by"] == mount_actor:
+            metadata = loads(row["metadata_json"], {})
+            if isinstance(metadata, dict) and metadata.get("git_commit"):
+                source = metadata.get("source_path")
+                if isinstance(source, str) and Path(source).is_absolute():
+                    donor = Path(source)
     try:
-        return store.materializer.materialize(entries, dest, base=base, attachments=attachments, backend=backend)
+        return materializer.materialize(
+            entries, dest, base=base, attachments=attachments, backend=backend,
+            donor=donor, capture_baseline=capture_baseline,
+        )
     except MaterializeError as exc:
         raise tri_error_from_materialize(exc) from None
 
@@ -4725,6 +5022,82 @@ def import_source_data(metadata: dict[str, Any], snapshot: dict[str, str]) -> di
     }
 
 
+def list_import_checkout(repo: Path, commit: str, tree: str) -> dict[str, dict[str, Any]] | None:
+    from tri.gitimport import tree_matches
+
+    try:
+        limit = 1024 * 1024
+        with subprocess.Popen(
+            ["git", "-C", str(repo), "ls-tree", "-r", "-z", "--full-tree", commit],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as listing:
+            assert listing.stdout is not None
+            data = listing.stdout.read(limit + 1)
+            if len(data) > limit:
+                listing.kill()
+                return None
+            if listing.wait() != 0:
+                return None
+        rows = data.rstrip(b"\0").split(b"\0", 4096)
+        if not 256 <= len(rows) <= 4096:
+            return None
+        records = []
+        entries = {}
+        object_ids = set()
+        for row in rows:
+            header, separator, filename = row.partition(b"\t")
+            mode, kind, raw_oid = header.split()
+            if not separator or kind != b"blob" or mode not in (b"100644", b"100755"):
+                return None
+            oid = raw_oid.decode("ascii")
+            name = normalize_path(filename.decode("utf-8"))
+            if name.encode("utf-8") != filename or name in entries or oid in object_ids:
+                return None
+            records.append((filename, mode, oid))
+            entries[name] = {"hash": oid, "mode": mode.decode("ascii"), "size": None}
+            object_ids.add(oid)
+        if path_collision(entries) is not None or not tree_matches(records, tree):
+            return None
+        return entries
+    except (OSError, ValueError, RecursionError, KeyError, TriError):
+        return None
+
+
+def observe_import_checkout(
+    materializer: Materializer, repo: Path, commit: str, tree: str, staging: Path,
+) -> dict[str, tuple[str, int, str]] | None:
+    """Capture disposable clones for comparison with the committed Tri snapshot."""
+    try:
+        if probe_clone(staging.parent) != "clonefile" or repo.stat().st_dev != staging.parent.stat().st_dev:
+            return None
+        entries = list_import_checkout(repo, commit, tree)
+        if entries is None:
+            return None
+        staging.mkdir()
+        observed: dict[str, tuple[int, str]] = {}
+        try:
+            placed = materializer._seed_base_from_donor(staging, entries, repo, observed)
+        except RuntimeError:
+            # A failure to start the optional workers leaves the regular checkout path available.
+            return None
+        if len(placed) != len(entries) or len(observed) != len(entries):
+            return None
+        return {name: (entry["mode"], *observed[entry["hash"]]) for name, entry in entries.items()}
+    except (OSError, ValueError, RecursionError, KeyError, TriError):
+        return None
+
+
+@contextlib.contextmanager
+def import_checkout_staging(store: Store) -> Iterator[Path]:
+    """Keep a disposable import tree under the existing run reaper's holder."""
+    with tempfile.TemporaryDirectory(prefix=".import-", suffix=".tmp", dir=store.runs, ignore_cleanup_errors=True) as temporary:
+        root = Path(temporary)
+        with FileLock(root / ".holder.lock") as holder:
+            if not holder.acquire(exclusive=True):
+                raise OSError("Could not lock the import checkout staging directory")
+            yield root / "source"
+
+
 def cmd_import(store: Store, args: argparse.Namespace, command: list[str], start: float) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
     require_not_task_scoped_actor(args.actor, action="project.import", object=str(repo))
@@ -4732,32 +5105,82 @@ def cmd_import(store: Store, args: argparse.Namespace, command: list[str], start
         raise TriError("path_not_found", "Repository path not found.", object=str(repo))
     ref = args.ref or (git_default_ref(repo) if (repo / ".git").exists() else "working")
     target_name = args.target or (ref if ref != "HEAD" else "head")
-    entries = build_entries_from_git(store, repo, ref) if (repo / ".git").exists() else build_entries_from_dir(store, repo, allow_symlinks=True, reject_escaping_symlinks=False)
+    is_git = (repo / ".git").exists()
+    metadata: dict[str, Any] = {"source_path": str(repo), "import_ref": ref}
+    if is_git:
+        metadata.update(git_import_metadata(repo, ref))
     now = utcnow()
     project_id = new_id("proj")
-    with store.conn:
-        store.conn.execute(
-            "INSERT INTO projects (id, name, root_path, created_at) VALUES (?, ?, ?, ?)",
-            (project_id, args.name, str(repo), now),
-        )
-        metadata: dict[str, Any] = {"source_path": str(repo), "import_ref": ref}
-        if (repo / ".git").exists():
-            metadata["git_commit"] = run_git(repo, ["rev-parse", ref], text=True).strip()
-            metadata["git_tree"] = run_git(repo, ["rev-parse", f"{ref}^{{tree}}"], text=True).strip()
-            metadata["git_author"] = git_author_metadata(repo, ref)
-        snapshot = store.create_snapshot(project_id, entries, parents=[], source="imported", actor=args.actor, metadata=metadata)
-        target_id = new_id("target")
-        store.conn.execute(
-            "INSERT INTO targets (id, project_id, name, snapshot_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (target_id, project_id, target_name, snapshot["id"], now),
-        )
-        evt = store.create_event(
-            kind="project.imported",
-            actor=args.actor,
-            project_id=project_id,
-            object_refs={"project": project_id, "target": target_id, "snapshot": snapshot["id"]},
-            output_fingerprints={"snapshot": snapshot["content_fingerprint"]},
-        )
+    with contextlib.ExitStack() as checkout:
+        pending = None
+        checkout_stage = None
+        installer_cleanup = None
+        if is_git and getattr(args, "prepare_import_checkout", False):
+            from concurrent.futures import ThreadPoolExecutor
+
+            try:
+                materializer = store.materializer
+                base_root = materializer.bases
+                base_root.mkdir(parents=True, exist_ok=True)
+                staging = checkout.enter_context(import_checkout_staging(store))
+                if store.backend == "sqlite" and store.object_store is None and store.row("SELECT 1 FROM blobs LIMIT 1", ()) is None:
+                    try:
+                        from tri.hybrid_source import ConcurrentImportStage
+                    except (AttributeError, ImportError, OSError):
+                        pass
+                    else:
+                        if probe_clone(staging.parent) == "clonefile":
+                            worker = checkout.enter_context(ThreadPoolExecutor(max_workers=1))
+                            listing = worker.submit(list_import_checkout, repo, metadata["git_commit"], metadata["git_tree"])
+                            installer = None
+                            if getattr(args, "prepare_import_installer", False):
+                                installer_cleanup = checkout.enter_context(contextlib.ExitStack())
+                                installer = installer_cleanup.enter_context(import_checkout_staging(store))
+                            checkout_stage = ConcurrentImportStage(checkout, staging, listing, installer)
+                if checkout_stage is None:
+                    worker = checkout.enter_context(ThreadPoolExecutor(max_workers=1))
+                    pending = worker.submit(observe_import_checkout, materializer, repo, metadata["git_commit"], metadata["git_tree"], staging)
+            except (OSError, RuntimeError):
+                pass
+
+        with store.conn:
+            entries = (
+                build_entries_from_git(store, repo, metadata["git_commit"], parallel=True, expected_tree=metadata["git_tree"], checkout_stage=checkout_stage)
+                if is_git
+                else build_entries_from_dir(store, repo, allow_symlinks=True, reject_escaping_symlinks=False)
+            )
+            store.conn.execute(
+                "INSERT INTO projects (id, name, root_path, created_at) VALUES (?, ?, ?, ?)",
+                (project_id, args.name, str(repo), now),
+            )
+            snapshot = store.create_snapshot(project_id, entries, parents=[], source="imported", actor=args.actor, metadata=metadata)
+            target_id = new_id("target")
+            store.conn.execute(
+                "INSERT INTO targets (id, project_id, name, snapshot_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (target_id, project_id, target_name, snapshot["id"], now),
+            )
+            evt = store.create_event(
+                kind="project.imported",
+                actor=args.actor,
+                project_id=project_id,
+                object_refs={"project": project_id, "target": target_id, "snapshot": snapshot["id"]},
+                output_fingerprints={"snapshot": snapshot["content_fingerprint"]},
+            )
+        if pending is not None or checkout_stage is not None:
+            observed = checkout_stage.result() if checkout_stage is not None else pending.result()
+            # The checkout contributes only a cache. Publish it after the durable snapshot commits.
+            if observed is not None and len(observed) == len(entries) and all(
+                observed.get(path) == (entry["mode"], entry["size"], entry["hash"]) for path, entry in entries.items()
+            ):
+                with contextlib.suppress(OSError):
+                    staging.rename(base_root / snapshot["root_tree"])
+                if checkout_stage is not None and checkout_stage.installer_ready:
+                    assert installer_cleanup is not None
+                    store.installer_checkouts[snapshot["id"]] = (
+                        args.actor, checkout_stage.installer_path, installer_cleanup.pop_all(),
+                    )
+    if is_git:
+        store.imported_checkouts[snapshot["id"]] = repo
     return envelope(
         "tri.import",
         command,
@@ -7038,6 +7461,35 @@ def cmd_workspace_archive(store: Store, args: argparse.Namespace, command: list[
     return set_workspace_status(store, args, command, start, status="archived", event_kind="workspace.archived")
 
 
+def stage_verified_checkout(source: Path, destination: Path) -> Materialization | None:
+    """Copy the already verified base into a disposable mount staging directory."""
+    try:
+        if not clone_dir(source, destination):
+            return None
+        state = Materialization(path=destination, backend="clone", degraded=False, used_base=True, clone_method="clonefile")
+        state.refresh_baseline()
+        return state
+    except OSError:
+        return None
+
+
+def publish_new_apfs_checkout(source: Path, destination: Path) -> bool:
+    import ctypes
+    import errno
+
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    except (OSError, AttributeError):
+        return False
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(os.fsencode(source), os.fsencode(destination), 0x00000004) == 0:  # RENAME_EXCL
+        return True
+    if ctypes.get_errno() in (errno.EEXIST, errno.ENOTEMPTY) or os.path.lexists(destination):
+        raise TriError("mount_path_in_use", "The checkout path appeared while the mount was being prepared.", object=str(destination))
+    return False
+
+
 def cmd_workspace_mount(store: Store, args: argparse.Namespace, command: list[str], start: float) -> dict[str, Any]:
     if args.virtual:
         return virtual.mount_local(store, args, command, start)
@@ -7060,17 +7512,74 @@ def cmd_workspace_mount(store: Store, args: argparse.Namespace, command: list[st
         raise TriError("invalid_command", "Pass either --ttl-seconds or --no-ttl, not both.", object=ws["id"])
     ttl_seconds = None if args.no_ttl else (args.ttl_seconds or DEFAULT_MOUNT_TTL_SECONDS)
     expires_at = lease_expiry(ttl_seconds) if ttl_seconds else None
+    sparse = normalize_path_patterns(args.paths)
+    checkout_entries = sparse_entries(entries, sparse)
+    require_checkout_paths(checkout_entries)
     claim_mount_path(store, root, actor=args.actor)
     lease_id = new_id("lease")
-    sparse = normalize_path_patterns(args.paths)
-    env_plan = EnvPlan() if args.no_env else plan_environments(store, ws["project_id"], entries, actor=args.actor, workspace=ws, purpose="mount", env_link=args.env_link)
-    materialization = materialize_entries(store, sparse_entries(entries, sparse), root, base_snapshot=None if sparse else ws["base_snapshot_id"], attachments=env_plan.attachments)
+    base_snapshot = None if sparse else ws["base_snapshot_id"]
+    with contextlib.ExitStack() as mount_cleanup:
+        prepare_env = (
+            base_snapshot is not None and not args.env_link and clone_dir_supported()
+            and os.environ.get("TRI_MATERIALIZE_BACKEND", "auto").lower() != "copy"
+        )
+        staged = None
+
+        def prepare_checkout(build: RunLease) -> None:
+            nonlocal staged
+            if staged is not None:
+                return
+            try:
+                source = store.materializer.bases / store.snapshot_tree_id(base_snapshot)
+                if (not source.is_dir() or store.materializer.clone_method_for(root.parent) != "clonefile"
+                        or store.runs.stat().st_dev != root.parent.stat().st_dev):
+                    return
+                try:
+                    os.utime(source)
+                except OSError:
+                    pass
+                from concurrent.futures import ThreadPoolExecutor
+
+                destination = checkout_staging_path(store, build.dir)
+                pool = mount_cleanup.enter_context(ThreadPoolExecutor(max_workers=1))
+                staged = pool.submit(stage_verified_checkout, source, destination)
+            except (OSError, RuntimeError, TriError):
+                return
+
+        can_stage = (
+            prepare_env and base_snapshot == ws["head_snapshot_id"] and not root.exists() and root.parent.is_dir()
+            and store.backend == "sqlite" and store.object_store is None
+            and not any(entry.get("mode") == "120000" for entry in entries.values())
+        )
+        env_plan = EnvPlan() if args.no_env else plan_environments(
+            store, ws["project_id"], entries, actor=args.actor, workspace=ws,
+            purpose="mount", env_link=args.env_link, base_snapshot=base_snapshot,
+            mount_cleanup=mount_cleanup if prepare_env else None,
+            prepare_source=prepare_checkout if can_stage else None,
+        )
+        materialization = staged.result() if staged is not None else None
+        if materialization is not None:
+            for item in env_plan.attachments:
+                if store.materializer._attach(materialization.path, item, materialization.clone_method, materialization.notes):
+                    materialization.skip_prefixes.append(item.rel)
+            if publish_new_apfs_checkout(materialization.path, root):
+                materialization.path = root
+            else:
+                claim_mount_path(store, root, actor=args.actor)
+                if os.path.lexists(root):
+                    raise TriError("mount_path_in_use", "The checkout path appeared while the mount was being prepared.", object=str(root))
+                materialization = None
+        if materialization is None:
+            materialization = materialize_entries(
+                store, checkout_entries, root, base_snapshot=base_snapshot,
+                attachments=env_plan.attachments, mount_actor=args.actor,
+            )
     env_plan.finalize(materialization)
     if read_only:
         make_materialization_read_only(root)
         materialization.refresh_baseline()
     baseline_path = store.leases_dir / f"{lease_id}.baseline.json"
-    materialization.save_baseline(baseline_path)
+    materialization.save_baseline(baseline_path, compact_lease=materialization.baseline.keys() <= checkout_entries.keys())
     with store.conn:
         store.conn.execute(
             "UPDATE workspaces SET materialized_path = ?, materialized_snapshot_id = ?, updated_at = ? WHERE id = ?",
@@ -7255,6 +7764,23 @@ def trash_dir(store: Store) -> Path:
     return store.home / "trash"
 
 
+def environment_staging_path(store: Store, build_dir: Path) -> Path:
+    """Keep unpublished output outside the installer sandbox, keyed by its lease."""
+    return store.home / "envs" / f".{build_dir.name}.tmp"
+
+
+def checkout_staging_path(store: Store, build_dir: Path) -> Path:
+    return store.runs / f".checkout-{build_dir.name}.tmp"
+
+
+def discard_environment_staging(store: Store, build_dir: Path) -> None:
+    for staging in (environment_staging_path(store, build_dir), checkout_staging_path(store, build_dir)):
+        if os.path.lexists(staging):
+            discard_tree(store, staging)
+            if os.path.lexists(staging):
+                raise OSError(f"Could not remove build staging directory: {staging}")
+
+
 def discard_tree(store: Store, path: Path) -> None:
     """Remove a released directory without making the caller wait for it.
 
@@ -7326,7 +7852,16 @@ class RunLease:
     """A directory Tri owns while a command runs, with a holder lock that the
     reaper probes to tell a live run from a crashed one."""
 
-    def __init__(self, store: Store, *, kind: str, key: str, workspace_id: str | None, before_snapshot: str | None) -> None:
+    def __init__(
+        self,
+        store: Store,
+        *,
+        kind: str,
+        key: str,
+        workspace_id: str | None,
+        before_snapshot: str | None,
+        env_build: tuple[str, sqlite3.Row] | None = None,
+    ) -> None:
         self.store = store
         self.id = new_id("lease")
         self.kind = kind
@@ -7334,17 +7869,29 @@ class RunLease:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.work = self.dir / "work"
         self.baseline_path = self.dir / "baseline.json"
+        self.capture_baseline = kind != "env_build"
         self.holder = FileLock(self.dir / ".holder.lock")
         self.holder.acquire(exclusive=True)
         self.command_finished = False
-        with store.conn:
-            store.conn.execute(
-                """
-                INSERT INTO disk_leases (id, kind, path, workspace_id, check_id, before_snapshot_id, baseline_path, holder_lock, backend, status, created_at, node_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?, ?)
-                """,
-                (self.id, kind, str(self.work), workspace_id, key, before_snapshot, str(self.baseline_path), str(self.dir / ".holder.lock"), utcnow(), store.node_id),
-            )
+        try:
+            with store.conn:
+                if env_build is not None:
+                    env_key, recipe = env_build
+                    # Publish the build and its active holder in one transaction.
+                    _record_env_build(store, env_key, recipe, status="building", error_json=None)
+                store.conn.execute(
+                    """
+                    INSERT INTO disk_leases (id, kind, path, workspace_id, check_id, before_snapshot_id, baseline_path, holder_lock, backend, status, created_at, node_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?, ?)
+                    """,
+                    (self.id, kind, str(self.work), workspace_id, key, before_snapshot, str(self.baseline_path) if self.capture_baseline else None, str(self.dir / ".holder.lock"), utcnow(), store.node_id),
+                )
+        except BaseException:
+            self.holder.close()
+            if env_build is not None:
+                with contextlib.suppress(OSError):
+                    discard_tree(store, self.dir)
+            raise
 
     def record_envs(self, plan: "EnvPlan") -> None:
         keys = [record["key"] for record in plan.records if record.get("key")]
@@ -7358,18 +7905,23 @@ class RunLease:
                 self.store.conn.execute("UPDATE disk_leases SET sparse_paths_json = ? WHERE id = ?", (dumps(patterns), self.id))
 
     def record_materialization(self, materialization: Materialization) -> None:
-        materialization.save_baseline(self.baseline_path)
+        if self.capture_baseline:
+            materialization.save_baseline(self.baseline_path)
         with self.store.conn:
             self.store.conn.execute("UPDATE disk_leases SET backend = ? WHERE id = ?", (materialization.backend, self.id))
 
     def release(self) -> None:
         # Mark released while still holding the holder lock, so a reaper that
         # sees the lock drop can never mistake a cleanup in progress for a crash.
-        with self.store.conn:
-            self.store.conn.execute("UPDATE disk_leases SET status = 'released', released_at = ? WHERE id = ? AND status = 'active'", (utcnow(), self.id))
-        # The reaper only claims 'active' leases, so the lock can drop now; it must
-        # close before removal because Windows cannot delete an open file.
-        self.holder.close()
+        try:
+            if self.kind == "env_build":
+                discard_environment_staging(self.store, self.dir)
+            with self.store.conn:
+                self.store.conn.execute("UPDATE disk_leases SET status = 'released', released_at = ? WHERE id = ? AND status = 'active'", (utcnow(), self.id))
+        finally:
+            # Leave an active lease for the reaper if releasing it fails.
+            # Windows also requires closing this lock before directory removal.
+            self.holder.close()
         discard_tree(self.store, self.dir)
 
     def abandon(self) -> None:
@@ -7768,6 +8320,8 @@ def _reap_claimed_disk_lease(store: Store, lease: sqlite3.Row, *, actor: str) ->
                     deleted_ignored={"count": 0, "paths": []},
                     actor=actor,
                 )
+    if lease["kind"] == "env_build":
+        discard_environment_staging(store, lease_dir)
     remove_tree(lease_dir)
     with store.conn:
         store.conn.execute(
@@ -8259,48 +8813,24 @@ def env_key(recipe: sqlite3.Row, entries: dict[str, dict[str, Any]]) -> tuple[st
     return f"env_{sha256(dumps(inputs).encode())[:24]}", inputs
 
 
-def freeze_read_only(root: Path) -> None:
-    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
-        for name in filenames:
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path):
-                continue
-            try:
-                os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) & ~0o222)
-            except OSError:
-                pass
-        for name in dirnames:
-            path = os.path.join(dirpath, name)
-            if not os.path.islink(path):
-                try:
-                    os.chmod(path, 0o555)
-                except OSError:
-                    pass
-
-
-def tree_size_bytes(root: Path) -> int:
-    total = 0
-    for dirpath, _, filenames in os.walk(root):
-        for name in filenames:
-            try:
-                total += os.lstat(os.path.join(dirpath, name)).st_size
-            except OSError:
-                pass
-    return total
+def freeze_read_only(root: Path, *, pool: Executor | None = None) -> int:
+    """Freeze shared outputs and return their logical byte size in one walk."""
+    return update_tree_modes(root, directory_mode=0o555, file_mode=lambda mode: mode & ~0o222, pool=pool,
+                             apfs_modes=(0, 0o7555))
 
 
 def _record_env_build(store: Store, key: str, recipe: sqlite3.Row, **fields: Any) -> None:
+    """Record the build inside the caller's transaction."""
     now = utcnow()
     existing = store.row("SELECT key FROM env_builds WHERE key = ?", (key,))
-    with store.conn:
-        if existing is None:
-            store.conn.execute(
-                "INSERT INTO env_builds (key, recipe_id, project_id, status, path, outputs_json, created_at, last_used_at) VALUES (?, ?, ?, 'building', '', ?, ?, ?)",
-                (key, recipe["id"], recipe["project_id"], recipe["outputs_json"], now, now),
-            )
-        if fields:
-            columns = ", ".join(f"{name} = ?" for name in fields)
-            store.conn.execute(f"UPDATE env_builds SET {columns} WHERE key = ?", (*fields.values(), key))
+    if existing is None:
+        store.conn.execute(
+            "INSERT INTO env_builds (key, recipe_id, project_id, status, path, outputs_json, created_at, last_used_at) VALUES (?, ?, ?, 'building', '', ?, ?, ?)",
+            (key, recipe["id"], recipe["project_id"], recipe["outputs_json"], now, now),
+        )
+    if fields:
+        columns = ", ".join(f"{name} = ?" for name in fields)
+        store.conn.execute(f"UPDATE env_builds SET {columns} WHERE key = ?", (*fields.values(), key))
 
 
 def claim_env_for_use(store: Store, key: str) -> bool:
@@ -8321,7 +8851,31 @@ def claim_env_for_eviction(store: Store, row: sqlite3.Row) -> bool:
         )
 
 
-def ensure_env(store: Store, recipe: sqlite3.Row, entries: dict[str, dict[str, Any]], *, actor: str, workspace: sqlite3.Row | None) -> tuple[sqlite3.Row, str]:
+def claim_prepared_installer_checkout(store: Store, snapshot: str, actor: str, destination: Path) -> Materialization | None:
+    prepared = store.installer_checkouts.get(snapshot)
+    if prepared is None or prepared[0] != actor:
+        return None
+    _, path, cleanup = store.installer_checkouts.pop(snapshot)
+    try:
+        os.rename(path, destination)
+    except OSError:
+        return None
+    finally:
+        cleanup.close()
+    return Materialization(path=destination, backend="clone", degraded=False, used_base=True, clone_method="clonefile")
+
+
+def ensure_env(
+    store: Store,
+    recipe: sqlite3.Row,
+    entries: dict[str, dict[str, Any]],
+    *,
+    actor: str,
+    workspace: sqlite3.Row | None,
+    base_snapshot: str | None = None,
+    mount_cleanup: contextlib.ExitStack | None = None,
+    prepare_source: Callable[[RunLease], None] | None = None,
+) -> tuple[sqlite3.Row, str, Path | None]:
     """Return a ready shared environment for ``entries``, building it once per key."""
     key, inputs = env_key(recipe, entries)
     envs_root = store.home / "envs"
@@ -8335,17 +8889,33 @@ def ensure_env(store: Store, recipe: sqlite3.Row, entries: dict[str, dict[str, A
 
     row = ready_row()
     if row is not None and claim_env_for_use(store, key):
-        return store.row("SELECT * FROM env_builds WHERE key = ?", (key,)), "reused"
+        return store.row("SELECT * FROM env_builds WHERE key = ?", (key,)), "reused", None
     key_lock = FileLock(envs_root / f".{key}.lock")
     key_lock.acquire(exclusive=True)
     try:
         row = ready_row()
         if row is not None and claim_env_for_use(store, key):
-            return store.row("SELECT * FROM env_builds WHERE key = ?", (key,)), "reused"
-        _record_env_build(store, key, recipe, status="building", error_json=None)
-        build = RunLease(store, kind="env_build", key=f"envbuild_{key}_{uuid.uuid4().hex[:8]}", workspace_id=workspace["id"] if workspace is not None else None, before_snapshot=None)
+            return store.row("SELECT * FROM env_builds WHERE key = ?", (key,)), "reused", None
+        build = RunLease(
+            store,
+            kind="env_build",
+            key=f"envbuild_{key}_{uuid.uuid4().hex[:8]}",
+            workspace_id=workspace["id"] if workspace is not None else None,
+            before_snapshot=None,
+            env_build=(key, recipe),
+        )
+        prepared = None
         try:
-            materialization = materialize_entries(store, entries, build.work)
+            # A full mount can share the pristine clone source with its installer.
+            materialization = None
+            if (mount_cleanup is not None and workspace is not None and base_snapshot is not None
+                    and workspace["head_snapshot_id"] == base_snapshot):
+                materialization = claim_prepared_installer_checkout(store, base_snapshot, actor, build.work)
+            if materialization is None:
+                materialization = materialize_entries(
+                    store, entries, build.work, base_snapshot=base_snapshot, capture_baseline=False,
+                    mount_actor=actor if mount_cleanup is not None else None,
+                )
             build.record_materialization(materialization)
             argv = split_command(recipe["install"])
             # Installs run hooks from workspace content (npm/pip scripts), so they share the run sandbox; they usually need the network.
@@ -8361,39 +8931,63 @@ def ensure_env(store: Store, recipe: sqlite3.Row, entries: dict[str, dict[str, A
             common = {"recipe": recipe["name"], "key": key, "stdout_artifact": stdout_artifact, "stderr_artifact": stderr_artifact}
             if exit_status != 0:
                 error = {"code": "env_build_failed", "exit_status": exit_status}
-                _record_env_build(store, key, recipe, status="failed", exit_status=exit_status, stdout_artifact=stdout_artifact, stderr_artifact=stderr_artifact, error_json=dumps(error), built_by=actor)
+                with store.conn:
+                    _record_env_build(store, key, recipe, status="failed", exit_status=exit_status, stdout_artifact=stdout_artifact, stderr_artifact=stderr_artifact, error_json=dumps(error), built_by=actor)
                 raise TriError("env_build_failed", f"Environment '{recipe['name']}' install command failed.", object=recipe["name"], exit_status=exit_status, retryable=True, **common)
             outputs = loads(recipe["outputs_json"], [])
             missing = [out_path for out_path in outputs if not os.path.lexists(build.work / out_path)]
             if missing:
                 error = {"code": "env_output_missing", "outputs": missing}
-                _record_env_build(store, key, recipe, status="failed", exit_status=exit_status, stdout_artifact=stdout_artifact, stderr_artifact=stderr_artifact, error_json=dumps(error), built_by=actor)
+                with store.conn:
+                    _record_env_build(store, key, recipe, status="failed", exit_status=exit_status, stdout_artifact=stdout_artifact, stderr_artifact=stderr_artifact, error_json=dumps(error), built_by=actor)
                 raise TriError("env_output_missing", f"Environment '{recipe['name']}' install did not produce its declared outputs.", object=recipe["name"], outputs=missing, retryable=False, **common)
-            staging = envs_root / f".{key}.{uuid.uuid4().hex}.tmp"
+            staging = environment_staging_path(store, build.dir)
             for out_path in outputs:
                 destination = staging / out_path
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(build.work / out_path, destination)
-            freeze_read_only(staging)
+            if mount_cleanup is not None and all(
+                (staging / rel).is_dir() and not (staging / rel).is_symlink() for rel in outputs
+            ):
+                if probe_clone(envs_root) == "clonefile":
+                    compact_apfs_environment(staging, build.dir)
+                # The mounted clone lives under the build lease until attached.
+                writable = build.dir / "mount-deps"
+                if clone_dir(staging, writable):
+                    prepared = writable
+                    mount_cleanup.callback(build.release)
+                    # Start the private source clone after the dependency clone ends.
+                    if prepare_source is not None:
+                        prepare_source(build)
+            if prepared is None:
+                size_bytes = freeze_read_only(staging)
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+
+                # One worker prepares the private clone while the others freeze the cache.
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    normalize = pool.submit(prepare_writable_environment, prepared)
+                    size_bytes = freeze_read_only(staging, pool=pool)
+                    normalize.result()
             final = envs_root / key
             if final.exists():
                 remove_tree(final)
             os.rename(staging, final)
-            _record_env_build(
-                store,
-                key,
-                recipe,
-                status="ready",
-                path=str(final),
-                size_bytes=tree_size_bytes(final),
-                exit_status=exit_status,
-                stdout_artifact=stdout_artifact,
-                stderr_artifact=stderr_artifact,
-                built_by=actor,
-                workspace_id=workspace["id"] if workspace is not None else None,
-                last_used_at=utcnow(),
-            )
             with store.conn:
+                _record_env_build(
+                    store,
+                    key,
+                    recipe,
+                    status="ready",
+                    path=str(final),
+                    size_bytes=size_bytes,
+                    exit_status=exit_status,
+                    stdout_artifact=stdout_artifact,
+                    stderr_artifact=stderr_artifact,
+                    built_by=actor,
+                    workspace_id=workspace["id"] if workspace is not None else None,
+                    last_used_at=utcnow(),
+                )
                 store.create_event(
                     kind="env.built",
                     actor=actor,
@@ -8402,10 +8996,11 @@ def ensure_env(store: Store, recipe: sqlite3.Row, entries: dict[str, dict[str, A
                     object_refs={"recipe": recipe["id"], "name": recipe["name"], "key": key, "inputs": inputs["files"], "platform": inputs["platform"]},
                 )
         finally:
-            build.release()
+            if prepared is None:
+                build.release()
         row = ready_row()
         assert row is not None
-        return row, "built"
+        return row, "built", prepared
     finally:
         key_lock.close()
 
@@ -8440,9 +9035,13 @@ def plan_environments(
     workspace: sqlite3.Row | None,
     purpose: str,
     env_link: bool = False,
+    base_snapshot: str | None = None,
+    mount_cleanup: contextlib.ExitStack | None = None,
+    prepare_source: Callable[[RunLease], None] | None = None,
 ) -> EnvPlan:
     plan = EnvPlan()
-    for recipe in store.rows("SELECT * FROM env_recipes WHERE project_id = ? ORDER BY name", (project_id,)):
+    recipes = store.rows("SELECT * FROM env_recipes WHERE project_id = ? ORDER BY name", (project_id,))
+    for recipe in recipes:
         outputs = loads(recipe["outputs_json"], [])
         free = [out_path for out_path in outputs if not any(path == out_path or path.startswith(out_path + "/") for path in entries)]
         conflicting = sorted(set(outputs) - set(free))
@@ -8452,13 +9051,20 @@ def plan_environments(
                 plan.private.append(recipe)
             plan.records.append({"recipe": recipe["name"], "key": None, "status": "per_run" if purpose == "run" else "skipped", "mode": "private", "outputs": free, "conflicting_outputs": conflicting})
             continue
-        build, status = ensure_env(store, recipe, entries, actor=actor, workspace=workspace)
         if recipe["mode"] == "auto":
             attach_mode = "auto" if purpose == "run" else ("link" if env_link else "clone-only")
         else:
             attach_mode = recipe["mode"]
+        build, status, prepared = ensure_env(
+            store, recipe, entries, actor=actor, workspace=workspace, base_snapshot=base_snapshot,
+            mount_cleanup=mount_cleanup if attach_mode == "clone-only" else None,
+            prepare_source=prepare_source if len(recipes) == 1 and attach_mode == "clone-only" else None,
+        )
         for out_path in free:
-            plan.attachments.append(Attachment(out_path, Path(build["path"]) / out_path, attach_mode))
+            plan.attachments.append(Attachment(
+                out_path, Path(build["path"]) / out_path, attach_mode,
+                prepared=prepared / out_path if prepared is not None else None,
+            ))
         plan.records.append({"recipe": recipe["name"], "key": build["key"], "status": status, "mode": attach_mode, "outputs": free, "conflicting_outputs": conflicting})
     return plan
 
@@ -8605,7 +9211,7 @@ def gc_compute(store: Store, *, retention_days: float, grace_seconds: float) -> 
     live_trees, live_blobs = store.collect_references(roots)
     blob_rows = [
         row
-        for row in store.rows("SELECT id, hash, size, object_path, created_at, last_referenced_at FROM blobs WHERE purged_at IS NULL")
+        for row in store.rows("SELECT id, hash, size, object_path, LENGTH(inline_data) AS inline_bytes, created_at, last_referenced_at FROM blobs WHERE purged_at IS NULL")
         if row["id"] not in live_blobs and (row["last_referenced_at"] or row["created_at"]) <= grace_cutoff
     ]
     tree_rows = [
@@ -8633,6 +9239,7 @@ def blob_object_path(store: Store, row: sqlite3.Row) -> Path:
 def gc_plan_summary(store: Store, computed: dict[str, Any]) -> dict[str, Any]:
     disk_bytes = 0
     for row in computed["blob_rows"]:
+        disk_bytes += row["inline_bytes"] or 0
         try:
             disk_bytes += blob_object_path(store, row).stat().st_size
         except OSError:
@@ -8656,7 +9263,9 @@ def delete_purged_objects(store: Store, hashes: list[str]) -> None:
     store.conn.execute("BEGIN IMMEDIATE")
     try:
         for digest in hashes:
-            row = store.conn.execute("SELECT purged_at FROM blobs WHERE hash = ?", (digest,)).fetchone()
+            row = store.conn.execute("SELECT purged_at FROM blobs WHERE id = ? AND hash = ?", (f"blob_{digest[:16]}", digest)).fetchone()
+            if row is None:
+                row = store.conn.execute("SELECT purged_at FROM blobs WHERE hash = ?", (digest,)).fetchone()
             if row is not None and row["purged_at"]:
                 store.object_store.delete(f"blobs/{digest}")
         store.conn.commit()
@@ -8699,7 +9308,8 @@ def gc_apply(store: Store, *, retention_days: float, grace_seconds: float, _afte
                     continue
                 purged_blobs += 1
                 purged_hashes.append(row["hash"])
-                store.conn.execute("UPDATE blobs SET purged_at = ? WHERE id = ?", (now, row["id"]))
+                store.conn.execute("UPDATE blobs SET purged_at = ?, inline_data = NULL WHERE id = ?", (now, row["id"]))
+                freed += row["inline_bytes"] or 0
                 path = blob_object_path(store, row)
                 try:
                     freed += path.stat().st_size
@@ -8811,9 +9421,11 @@ def evict_caches(store: Store, *, clear: bool = False) -> dict[str, Any]:
         candidates = []
         for child in bases_root.iterdir():
             if child.name.startswith("."):
-                modified = datetime.fromtimestamp(child.stat().st_mtime, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-                if child.name.endswith(".tmp") and modified < stale_tmp:
-                    remove_tree(child)
+                if child.name.endswith(".tmp"):
+                    with contextlib.suppress(FileNotFoundError):
+                        modified = datetime.fromtimestamp(child.stat().st_mtime, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                        if modified < stale_tmp:
+                            remove_tree(child)
                 continue
             if str(child) in in_use:
                 continue
@@ -9122,7 +9734,7 @@ def cmd_workspace_sync(store: Store, args: argparse.Namespace, command: list[str
     def record_sync_baseline() -> None:
         if materialization is not None and baseline_file is not None:
             materialization.update_baseline(observed, scanned_deleted)
-            materialization.save_baseline(baseline_file)
+            materialization.save_baseline(baseline_file, compact_lease=materialization.baseline.keys() <= after_entries.keys())
         renew_mount_lease(store, lease["id"])
 
     if not paths:
@@ -16724,7 +17336,9 @@ def cmd_batch(store: Store, args: argparse.Namespace, command: list[str], start:
         raise TriError("invalid_command", "Batch plan must be a JSON object.")
     if args.continue_on_error:
         payload = {**payload, "continue_on_error": True}
-    data, ok = run_batch_payload(store, payload, default_actor=args.actor, start=start)
+    data, ok = run_batch_payload(
+        store, payload, default_actor=args.actor, start=start, prepare_checkouts=can_prepare_batch_checkouts(store),
+    )
     return envelope("tri.batch", command, actor=args.actor, start=start, ok=ok, data=data)
 
 
@@ -17343,7 +17957,10 @@ def cmd_mcp(store: Store, args: argparse.Namespace, command: list[str], start: f
         batch_start = time.time()
         batch_store = Store()
         try:
-            data, ok = run_batch_payload(batch_store, payload, default_actor=actor, start=batch_start, pinned_actor=actor)
+            data, ok = run_batch_payload(
+                batch_store, payload, default_actor=actor, start=batch_start, pinned_actor=actor,
+                prepare_checkouts=can_prepare_batch_checkouts(batch_store),
+            )
             return envelope("tri.batch", ["tri", "batch"], actor=actor, start=batch_start, ok=ok, data=data)
         except TriError as exc:
             return envelope("tri.error", ["tri", "batch"], ok=False, actor=actor, start=batch_start, diagnostics=[exc.diagnostic])
@@ -17429,7 +18046,7 @@ def copy_shared_objects(store: Store, db: Path, dest: Path) -> dict[str, int]:
     files = 0
     size = 0
     try:
-        wanted = [(f"blobs/{digest}", dest / "objects" / "blobs" / digest[:2] / digest) for (digest,) in conn.execute("SELECT hash FROM blobs WHERE purged_at IS NULL")]
+        wanted = [(f"blobs/{digest}", dest / "objects" / "blobs" / digest[:2] / digest) for (digest,) in conn.execute("SELECT hash FROM blobs WHERE purged_at IS NULL AND inline_data IS NULL")]
         for (path,) in conn.execute("SELECT path FROM artifacts"):
             if isinstance(path, str) and not Path(path).is_absolute():
                 wanted.append((path, dest / path))
@@ -17527,11 +18144,15 @@ def cmd_storage_migrate(store: Store, args: argparse.Namespace, command: list[st
             # Content first: every row copied below must find its object.
             for row in store.rows("SELECT * FROM blobs WHERE purged_at IS NULL"):
                 path = blob_object_path(store, row)
-                if path.exists():
+                if row["inline_data"] is not None:
+                    data = base64.b64decode(row["inline_data"], validate=True)
+                elif path.exists():
                     data = path.read_bytes()
-                    objects.put(f"blobs/{row['hash']}", data)
-                    uploaded["blobs"] += 1
-                    uploaded["bytes"] += len(data)
+                else:
+                    continue
+                objects.put(f"blobs/{row['hash']}", data)
+                uploaded["blobs"] += 1
+                uploaded["bytes"] += len(data)
             for kind, sql, column in (("artifacts", "SELECT path FROM artifacts", "path"), ("secrets", "SELECT value_path FROM secret_refs", "value_path")):
                 for row in store.rows(sql):
                     local = home_file(row[column])
@@ -17604,17 +18225,21 @@ def cmd_backup_verify(store: Store, args: argparse.Namespace, command: list[str]
         if integrity != "ok":
             problems.append({"kind": "database", "detail": integrity})
         checked = 0
-        for blob_id, digest, size, object_path in conn.execute("SELECT id, hash, size, object_path FROM blobs WHERE purged_at IS NULL"):
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(blobs)")}
+        inline_column = "inline_data" if "inline_data" in columns else "NULL"
+        for blob_id, digest, object_path, inline_data in conn.execute(f"SELECT id, hash, object_path, {inline_column} FROM blobs WHERE purged_at IS NULL"):
             checked += 1
             path = dest / "objects" / "blobs" / (object_path if object_path and not Path(object_path).is_absolute() else f"{digest[:2]}/{digest}")
-            if not path.exists():
+            if inline_data is None and not path.exists():
                 problems.append({"kind": "missing_blob", "blob": blob_id})
                 continue
             if args.deep:
-                data = path.read_bytes()
-                if data.startswith(COMPRESSED_BLOB_MAGIC):
-                    data = zlib.decompress(data[len(COMPRESSED_BLOB_MAGIC):])
-                if hashlib.sha256(data).hexdigest() != digest:
+                try:
+                    stored = base64.b64decode(inline_data, validate=True) if inline_data is not None else path.read_bytes()
+                    valid = sha256(unpack_blob(stored, digest)) == digest
+                except (ValueError, zlib.error):
+                    valid = False
+                if not valid:
                     problems.append({"kind": "corrupt_blob", "blob": blob_id})
         artifacts = 0
         for artifact_id, path in conn.execute("SELECT id, path FROM artifacts"):
@@ -18726,6 +19351,8 @@ def execute_argv(
     pinned_actor: str | None = None,
     server_paths_allowed: bool = True,
     forward_remote: bool = True,
+    checkout_projects: set[str] | None = None,
+    installer_projects: set[str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run one Tri command. pinned_actor is an authenticated identity: the command
     runs as that actor and any other --actor in argv is refused. With
@@ -18784,6 +19411,9 @@ def execute_argv(
             require_no_server_paths(args, actor=getattr(args, "actor", effective_actor))
         except TriError as exc:
             return envelope("tri.error", ["tri", *argv], ok=False, actor=getattr(args, "actor", effective_actor), diagnostics=[exc.diagnostic], start=start), 1
+    if checkout_projects and getattr(args, "cmd", None) == "import" and args.name in checkout_projects:
+        args.prepare_import_checkout = True
+        args.prepare_import_installer = installer_projects is not None and args.name in installer_projects
     if getattr(args, "cmd", None) in ("serve", "worker"):
         os.environ.setdefault("TRI_SQLITE_JOURNAL", "WAL")
         if pack_on_close is None:

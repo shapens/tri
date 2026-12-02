@@ -151,6 +151,51 @@ class MaterializerTests(unittest.TestCase):
             self.assertTrue(st.st_mode & 0o200, f"{path} must be writable")
             self.assertEqual(int(st.st_mtime), FIXED_MTIME, path)
 
+    @unittest.skipUnless(sys.platform == "darwin" and hasattr(os, "O_NOFOLLOW_ANY"), "macOS directory attribute batching")
+    def test_apfs_mode_batch_preserves_sizes_and_leaves_symlinks_to_the_portable_walk(self) -> None:
+        import stat
+        from unittest.mock import patch
+
+        from tri import apfs_tree_modes
+        from tri.cli import freeze_read_only
+        from tri.materialize import probe_clone
+
+        root = self.root.resolve()
+        if probe_clone(root) != "clonefile":
+            self.skipTest("APFS clone backend unavailable")
+        regular = root / "cache" / "regular"
+        mixed = root / "cache" / "mixed"
+        contents = b"dependency payload\n"
+        for directory in (regular, mixed):
+            directory.mkdir(parents=True)
+            for index in range(16):
+                (directory / str(index)).write_bytes(contents)
+        executable = regular / "0"
+        executable.chmod(0o751)
+        outside = root / "outside"
+        outside.write_bytes(b"outside the cache\n")
+        outside.chmod(0o660)
+        link = mixed / "outside"
+        link.symlink_to(outside)
+        link_mode = link.lstat().st_mode
+        measured = {}
+        original = apfs_tree_modes.update_file_modes
+
+        def observe(directory, filenames, file_mode):
+            size = original(directory, filenames, file_mode)
+            measured[Path(directory)] = size
+            return size
+
+        with patch.object(apfs_tree_modes, "update_file_modes", observe):
+            size = freeze_read_only(root / "cache")
+
+        self.assertEqual(size, 32 * len(contents) + link.lstat().st_size)
+        self.assertEqual(measured, {regular: 16 * len(contents), mixed: None})
+        self.assertEqual(stat.S_IMODE(executable.stat().st_mode), 0o551)
+        self.assertEqual(stat.S_IMODE((mixed / "0").stat().st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o660)
+        self.assertEqual(link.lstat().st_mode, link_mode)
+
     def test_materialize_clone_and_copy_produce_identical_trees(self) -> None:
         from tri.materialize import probe_clone
 
@@ -251,6 +296,33 @@ class MaterializerTests(unittest.TestCase):
         self.assertEqual(loaded.backend, mat.backend)
         self.assertEqual(loaded.scan(self.entries), (["README.md"], []))
 
+    def test_large_mount_baseline_roundtrip(self) -> None:
+        from tri.materialize import load_materialization
+
+        dest = self.root / "w"
+        baseline = self.root / "baseline.json"
+        entries = {path: entry for path, entry in self.entries.items() if entry["mode"] != "120000"}
+        for index in range(512):
+            entries[f"many/{index}.txt"] = self.blobs.entry(f"{index}\n".encode())
+        mat = self.materializer.materialize(entries, dest, backend="copy")
+        mat.save_baseline(baseline)
+        self.assertIn("baseline_zlib", json.loads(baseline.read_text()))
+        legacy = load_materialization(dest, baseline)
+        mat.save_baseline(baseline, compact_lease=True)
+        compact_payload = json.loads(baseline.read_text())
+        self.assertIn("baseline_delta_zlib", compact_payload.keys())
+        compact = load_materialization(dest, baseline)
+        self.assertEqual(legacy.baseline, mat.baseline)
+        self.assertEqual(compact.baseline, mat.baseline)
+        (dest / "many" / "0.txt").write_text("changed\n")
+        (dest / "many" / "1.txt").unlink()
+        for restored in (legacy, compact):
+            self.assertEqual(restored.scan(entries), (["many/0.txt"], ["many/1.txt"]))
+
+        compact_payload["baseline_delta_zlib"] = "damaged payload"
+        baseline.write_text(json.dumps(compact_payload))
+        self.assertEqual(load_materialization(dest, baseline).baseline, {})
+
     def test_release_removes_directory(self) -> None:
         dest = self.root / "w"
         mat = self.materializer.materialize(self.entries, dest)
@@ -297,6 +369,104 @@ class MaterializerTests(unittest.TestCase):
             self.assertTrue(second.used_base)
             self.assertEqual(sorted(p.name for p in (self.home / "bases").iterdir() if not p.name.startswith(".")), ["tree_base1"])
         self.assertEqual(first.scan(head), ([], []))
+
+    @unittest.skipUnless(sys.platform == "darwin", "APFS block sharing check")
+    def test_git_checkout_donor_rejects_changed_bytes_symlinks_and_xattrs(self) -> None:
+        import subprocess
+
+        from tri.materialize import probe_clone
+
+        if not probe_clone(self.root) or not hasattr(os, "O_NOFOLLOW_ANY"):
+            self.skipTest("verified donor cloning unavailable")
+        donor = self.root.resolve() / "donor"
+        donor.mkdir()
+        outside = self.root.resolve() / "outside"
+        outside.mkdir()
+        entries = {name: self.blobs.entry(b"committed\n") for name in ("edited", "pristine", "tagged", "via-link/file")}
+        (outside / "file").write_bytes(b"committed\n")
+        (donor / "via-link").symlink_to(outside, target_is_directory=True)
+        (donor / "edited").write_bytes(b"dirty-now!\n")
+        (donor / "pristine").write_bytes(b"committed\n")
+        (donor / "tagged").write_bytes(b"committed\n")
+        subprocess.run(["xattr", "-w", "com.tri.test", "ignored", str(donor / "tagged")], check=True)
+        from tri.materialize import clone_file_xattrs, clone_verified_file
+
+        with tempfile.TemporaryFile(dir=self.root) as sample:
+            xattrs = clone_file_xattrs(sample.fileno())
+
+        digest = entries["pristine"]["hash"]
+        for name in ("edited", "tagged", "via-link/file"):
+            out = self.root / "rejected"
+            self.assertFalse(clone_verified_file(donor / name, out, digest, len(b"committed\n"), 0o644, xattrs))
+            self.assertFalse(out.exists())
+        out = self.root / "accepted"
+        self.assertTrue(clone_verified_file(donor / "pristine", out, digest, len(b"committed\n"), 0o644, xattrs))
+        out.write_bytes(b"changed\n")
+        self.assertEqual((donor / "pristine").read_bytes(), b"committed\n")
+        result = self.materializer.materialize(entries, self.root / "mount", base=("tree_base", entries), donor=donor)
+        self.assert_tree_matches(result.path, entries)
+
+    @unittest.skipUnless(sys.platform == "darwin", "APFS block sharing check")
+    def test_git_checkout_donor_verifies_a_whole_leaf_before_reusing_it(self) -> None:
+        from unittest.mock import patch
+
+        from tri import materialize
+
+        if materialize.probe_clone(self.root) != "clonefile" or not hasattr(os, "O_NOFOLLOW_ANY"):
+            self.skipTest("verified donor cloning unavailable")
+        donor = self.root.resolve() / "donor"
+        entries = {}
+        for group in ("clean", "dirty", "extra"):
+            (donor / group).mkdir(parents=True)
+            for index in range(32):
+                path = f"{group}/file-{index}"
+                content = path.encode()
+                (donor / path).write_bytes(content)
+                entries[path] = self.blobs.entry(content)
+        (donor / "dirty/file-0").write_bytes(b"x" * entries["dirty/file-0"]["size"])
+        (donor / "extra/untracked").symlink_to("file-0")
+        (donor / "clean/file-0").chmod(0o600)
+
+        attempts = {}
+        clone_leaf = materialize._clone_verified_leaf
+
+        def record_leaf(source_fd, target, *args):
+            accepted = clone_leaf(source_fd, target, *args)
+            attempts[target.name] = accepted
+            return accepted
+
+        with patch.object(materialize, "_clone_verified_leaf", record_leaf):
+            result = self.materializer.materialize(
+                entries, self.root / "mount", base=("tree_base", entries), donor=donor,
+            )
+        self.assertEqual(attempts, {"clean": True, "dirty": False, "extra": False})
+        self.assertTrue(result.used_base)
+        self.assert_tree_matches(result.path, entries)
+        self.assertFalse(os.path.lexists(result.path / "extra/untracked"))
+        self.assertEqual((result.path / "clean/file-0").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((donor / "clean/file-0").stat().st_mode & 0o777, 0o600)
+        (result.path / "clean/file-0").write_text("lease edit")
+        self.assertEqual((donor / "clean/file-0").read_bytes(), b"clean/file-0")
+        base = self.home / "bases" / "tree_base"
+        self.assert_tree_matches(base, entries)
+        self.assertFalse(any(p.name.startswith(".seed-") for p in base.rglob("*")))
+
+    @unittest.skipUnless(sys.platform == "darwin", "APFS block sharing check")
+    def test_cold_base_does_not_populate_raw_file_cache(self) -> None:
+        from tri.materialize import probe_clone
+
+        if not probe_clone(self.root):
+            self.skipTest("volume cannot clone")
+        regular = self.blobs.entry(b"shared bytes\n")
+        executable = self.blobs.entry(b"shared bytes\n", mode="100755")
+        entries = {"one": regular, "two": regular, "bin/three": executable}
+        mounted = self.materializer.materialize(entries, self.root / "mount", base=("tree_base", entries))
+        self.assertTrue(mounted.used_base)
+        self.assert_tree_matches(mounted.path, entries)
+        self.assertEqual(self.cache.size_bytes(), 0)
+        (mounted.path / "one").write_text("changed\n")
+        self.assertEqual((mounted.path / "two").read_bytes(), b"shared bytes\n")
+        self.assert_tree_matches(self.home / "bases" / "tree_base", entries)
 
     @unittest.skipUnless(sys.platform == "darwin", "APFS block sharing check")
     def test_clone_backend_shares_blocks(self) -> None:
@@ -727,6 +897,140 @@ class EnvCacheTests(TriHarness):
         builds = self.tri("env", "inspect", "app", "deps")["data"]["builds"]
         self.assertEqual([b["status"] for b in builds], ["ready"])
 
+    def test_environment_ready_status_and_event_commit_together(self) -> None:
+        from unittest.mock import patch
+
+        from tri.cli import Store, TriError
+
+        self.define()
+        workspace = self.workspace()
+        destination = self.root / "mount"
+        create_event = Store.create_event
+
+        def interrupt_publication(store, *, kind, **fields):
+            if kind == "env.built":
+                raise TriError("test_event_failure", "Injected failure during environment publication.")
+            return create_event(store, kind=kind, **fields)
+
+        with patch.object(Store, "create_event", interrupt_publication):
+            failed = self.tri("workspace", "mount", workspace, str(destination), ok=False)
+        self.assertEqual(failed["diagnostics"][0]["code"], "test_event_failure")
+        self.assertFalse(destination.exists())
+        builds = self.tri("env", "inspect", "app", "deps")["data"]["builds"]
+        self.assertEqual([build["status"] for build in builds], ["building"])
+        events = self.tri("events", "list", "--project", "app", "--kind", "env.built")["data"]["events"]
+        self.assertEqual(events, [])
+
+        ready = self.tri("workspace", "mount", workspace, str(destination))["data"]
+        self.assertEqual(ready["environments"][0]["status"], "built")
+        builds = self.tri("env", "inspect", "app", "deps")["data"]["builds"]
+        self.assertEqual([build["status"] for build in builds], ["ready"])
+        self.assertEqual((Path(builds[0]["path"]) / "deps" / "pkg" / "lib.txt").read_text(), "v1\n")
+        events = self.tri("events", "list", "--project", "app", "--kind", "env.built")["data"]["events"]
+        self.assertEqual(len(events), 1)
+
+    def test_environment_staging_is_removed_on_release_and_reap(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        self.define()
+        workspace = self.workspace()
+        destination = self.root / "mount"
+        envs = Path(os.environ["TRI_HOME"]) / "envs"
+        # Interrupt the publish rename after the install has produced real files.
+        script = """
+import os
+import sys
+from pathlib import Path
+from tri import cli
+
+scenario, workspace, destination = sys.argv[1:]
+envs = (Path(os.environ["TRI_HOME"]) / "envs").resolve()
+rename = os.rename
+
+def interrupt(source, target, *args, **kwargs):
+    source, target = Path(source), Path(target)
+    if source.parent.resolve() == envs and source.name.startswith(".") and target.parent.resolve() == envs:
+        assert (source / "deps/pkg/lib.txt").read_text() == "v1\\n"
+        if scenario == "crash":
+            os._exit(42)
+        raise cli.TriError("test_publication_failure", "Injected failure before publishing the environment.")
+    return rename(source, target, *args, **kwargs)
+
+os.rename = interrupt
+cli.main(["workspace", "mount", workspace, destination])
+"""
+        with patch.dict(os.environ, {"TRI_DEFER_CLEANUP": "0"}):
+            for scenario in ("handled", "crash"):
+                with self.subTest(scenario=scenario):
+                    child = subprocess.run([sys.executable, "-c", script, scenario, workspace, str(destination)],
+                                           cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True)
+                    self.assertEqual(child.returncode, 42 if scenario == "crash" else 1, child.stderr)
+                    self.assertFalse(destination.exists())
+                    if scenario == "crash":
+                        self.assertEqual(len(list(envs.glob(".*.tmp"))), 1)
+                        reaped = self.tri("leases", "reap")["data"]
+                        self.assertEqual(reaped["errors"], [])
+                        self.assertEqual([lease["kind"] for lease in reaped["reaped"]], ["env_build"])
+                    else:
+                        self.assertEqual(json.loads(child.stdout)["diagnostics"][0]["code"], "test_publication_failure")
+                    self.assertEqual(list(envs.glob(".*.tmp")), [])
+
+            mounted = self.tri("workspace", "mount", workspace, str(destination))["data"]
+            self.assertEqual(mounted["environments"][0]["status"], "built")
+            ready = self.tri("env", "inspect", "app", "deps")["data"]["builds"]
+            self.assertEqual((Path(ready[0]["path"]) / "deps/pkg/lib.txt").read_text(), "v1\n")
+            events = self.tri("events", "list", "--project", "app", "--kind", "env.built")["data"]["events"]
+            self.assertEqual(len(events), 1)
+
+    @unittest.skipIf(os.environ.get("TRI_DATABASE_URL"), "injects an SQLite write failure")
+    def test_environment_start_rolls_back_when_lease_registration_fails(self) -> None:
+        import sqlite3
+        from unittest.mock import patch
+
+        from tri.cli import Store, execute_argv
+
+        self.define()
+        workspace = self.workspace()
+        destination = self.root / "mount"
+        mount = ["workspace", "mount", workspace, str(destination)]
+
+        def deny_lease(action, table, _column, _database, _trigger):
+            if action == sqlite3.SQLITE_INSERT and table == "disk_leases":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        with patch.dict(os.environ, {"TRI_DEFER_CLEANUP": "0"}):
+            store = Store()
+            try:
+                store.conn.set_authorizer(deny_lease)
+                try:
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "not authorized"):
+                        execute_argv(mount, store=store)
+                finally:
+                    store.conn.set_authorizer(None)
+                self.assertFalse(destination.exists())
+                self.assertEqual(store.rows("SELECT key FROM env_builds"), [])
+                self.assertEqual(store.rows("SELECT id FROM disk_leases"), [])
+                self.assertEqual(list(store.runs.iterdir()), [])
+            finally:
+                store.close()
+
+        self.assertEqual(self.builds(), 0)
+        result = self.tri(*mount)["data"]
+        self.assertEqual(result["environments"][0]["status"], "built")
+        self.assertEqual(self.builds(), 1)
+
+    @unittest.skipUnless(POSIX, "POSIX directory permissions are required")
+    def test_env_cache_counts_and_freezes_initially_unreadable_outputs(self) -> None:
+        self.define(install='sh -c "mkdir -p deps/pkg && printf xyz > deps/pkg/lib && chmod 000 deps/pkg"')
+        check = self.run_cmd(self.workspace(), "cat deps/pkg/lib")
+        self.assertEqual(check["status"], "passed")
+        build = self.tri("env", "inspect", "app", "deps")["data"]["builds"][0]
+        self.assertEqual(build["size_bytes"], 3)
+        cached = Path(build["path"]) / "deps" / "pkg" / "lib"
+        self.assertEqual(cached.stat().st_mode & 0o222, 0)
+
     def test_env_rebuilt_when_key_file_changes(self) -> None:
         self.define()
         ws_a = self.workspace()
@@ -835,6 +1139,261 @@ class EnvCacheTests(TriHarness):
         self.assertTrue((linked / "deps").is_symlink())
         self.assertEqual((linked / "deps" / "pkg" / "lib.txt").read_text(), "v1\n")
 
+    @unittest.skipUnless(sys.platform == "darwin", "APFS transparent file compression check")
+    def test_cold_apfs_environment_compacts_only_plain_files_and_keeps_edits_private(self) -> None:
+        import shlex
+        import stat
+        import subprocess
+
+        from tri.materialize import probe_clone
+
+        if probe_clone(self.root) != "clonefile" or not hasattr(os, "O_NOFOLLOW_ANY"):
+            self.skipTest("APFS clone backend unavailable")
+        script = r"""
+import os
+from pathlib import Path
+import subprocess
+
+deps = Path("deps")
+deps.mkdir()
+body = b"library\n" * 512
+for name in ("plain", "tagged", "linked"):
+    (deps / name).write_bytes(body)
+os.link(deps / "linked", deps / "second-link")
+(deps / "alias").symlink_to("plain")
+(deps / "plain").chmod(0o751)
+os.utime(deps / "plain", (946684800, 946684800))
+subprocess.run(["/usr/bin/xattr", "-w", "com.tri.test", "kept", str(deps / "tagged")], check=True)
+"""
+        self.define(install=shlex.join([sys.executable, "-c", script]))
+        first_ws = self.workspace()
+        first = self.root / "first"
+        mounted = self.tri("workspace", "mount", first_ws, str(first))["data"]
+        self.assertEqual(mounted["environments"][0]["status"], "built")
+        build = self.tri("env", "inspect", "app", "deps")["data"]["builds"][0]
+        shared = Path(build["path"]) / "deps"
+        plain = first / "deps/plain"
+        self.assertEqual(plain.read_bytes(), b"library\n" * 512)
+        self.assertEqual((first / "deps/alias").readlink(), Path("plain"))
+        self.assertTrue(plain.stat().st_flags & stat.UF_COMPRESSED)
+        self.assertEqual(plain.stat().st_mode & 0o777, 0o751)
+        self.assertEqual(plain.stat().st_mtime, 946684800)
+        self.assertEqual((shared / "plain").stat().st_mode & 0o777, 0o551)
+        for name in ("tagged", "linked", "second-link"):
+            self.assertEqual((shared / name).stat().st_flags & stat.UF_COMPRESSED, 0)
+        self.assertEqual((shared / "linked").stat().st_ino, (shared / "second-link").stat().st_ino)
+        self.assertEqual(subprocess.check_output(["/usr/bin/xattr", "-p", "com.tri.test", shared / "tagged"]).strip(), b"kept")
+        plain.write_bytes(b"lease edit")
+        self.assertEqual(self.tri("workspace", "sync", first_ws)["data"]["paths"], [])
+        second = self.root / "second"
+        mounted = self.tri("workspace", "mount", self.workspace(), str(second))["data"]
+        self.assertEqual(mounted["environments"][0]["status"], "reused")
+        self.assertEqual((second / "deps/plain").read_bytes(), b"library\n" * 512)
+        self.assertEqual((shared / "plain").read_bytes(), b"library\n" * 512)
+        os.environ["TRI_MATERIALIZE_BACKEND"] = "copy"
+        copied = self.tri(
+            "run", first_ws, "--", sys.executable, "-c",
+            r"from pathlib import Path; assert Path('deps/plain').read_bytes() == b'library\n' * 512",
+        )["data"]
+        self.assertEqual(copied["status"], "passed")
+
+    @unittest.skipUnless(sys.platform == "darwin", "APFS directory clone ordering")
+    @unittest.skipIf(os.environ.get("TRI_DATABASE_URL") or os.environ.get("TRI_OBJECT_STORE"), "local checkout cache")
+    def test_cold_mount_stages_source_after_cloning_dependencies(self) -> None:
+        from unittest.mock import patch
+
+        from tri import cli
+        from tri.materialize import probe_clone
+
+        if probe_clone(self.root) != "clonefile":
+            self.skipTest("APFS clone backend unavailable")
+        self.define(install='sh -c "mkdir deps && cp src/app.txt deps/input && echo installer > src/app.txt"')
+        workspace = self.workspace()
+        destination = self.root / "mount"
+        runs = (Path(os.environ["TRI_HOME"]) / "runs").resolve()
+        real_clone = cli.clone_dir
+        paths = []
+
+        def observe(source, target):
+            result = real_clone(source, target)
+            if target.name == "mount-deps" or target.name.startswith(".checkout-"):
+                paths.append((target, result))
+            return result
+
+        with patch.object(cli, "clone_dir", observe):
+            mount = self.tri("workspace", "mount", workspace, str(destination))["data"]
+        self.assertEqual(mount["environments"][0]["status"], "built")
+        self.assertEqual(len(paths), 2)
+        deps, prepared = paths
+        self.assertEqual(deps[0].name, "mount-deps")
+        self.assertEqual(prepared[0].parent.resolve(), runs)
+        self.assertTrue(deps[1] and prepared[1])
+        self.assertFalse(prepared[0].exists())
+        self.assertEqual((destination / "src/app.txt").read_text(), "one\n")
+        self.assertEqual((destination / "deps/input").read_text(), "one\n")
+        (destination / "src/app.txt").write_text("private workspace edit\n")
+        self.assertEqual(self.tri("workspace", "sync", workspace)["data"]["paths"], ["src/app.txt"])
+
+    def test_cold_mount_shares_base_with_isolated_env_build(self) -> None:
+        from unittest.mock import patch
+
+        from tri.materialize import Materializer, clone_dir_supported, probe_clone
+
+        self.define(install='sh -c "mkdir deps && cp src/app.txt deps/input && chmod 666 deps/input && echo installer > src/app.txt"')
+        ws = self.workspace()
+        self.tri("files", "write", ws, "src/app.txt", "--text", "workspace\n")
+        root = self.root / "checkout"
+        can_clone = probe_clone(Path(os.environ["TRI_HOME"])) is not None
+        extra = [] if can_clone else ["--env-link"]
+        original = Materializer.materialize
+        used_bases = []
+
+        def record_materialization(materializer, *args, **kwargs):
+            result = original(materializer, *args, **kwargs)
+            used_bases.append(result.used_base)
+            return result
+
+        with patch.object(Materializer, "materialize", record_materialization):
+            mounted = self.tri("workspace", "mount", ws, str(root), *extra)["data"]
+
+        if can_clone and clone_dir_supported():
+            self.assertEqual(used_bases, [True, True])
+        self.assertEqual(mounted["environments"][0]["status"], "built")
+        self.assertEqual((root / "deps" / "input").read_text(), "workspace\n")
+        if can_clone and POSIX:
+            mounted_dep = root / "deps" / "input"
+            build = self.tri("env", "inspect", "app", "deps")["data"]["builds"][0]
+            cached_dep = Path(build["path"]) / "deps" / "input"
+            self.assertEqual(cached_dep.stat().st_mode & 0o222, 0)
+            self.assertEqual(mounted_dep.stat().st_mode & 0o222, 0o200)
+            mounted_dep.write_text("private edit\n")
+            self.assertEqual(cached_dep.read_text(), "workspace\n")
+        self.assertEqual((root / "src" / "app.txt").read_text(), "workspace\n")
+        self.assertEqual((self.repo / "src" / "app.txt").read_text(), "one\n")
+        self.assertEqual(self.tri("workspace", "sync", ws)["data"]["paths"], [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "APFS Git donor check")
+    def test_separate_mount_reuses_verified_git_donor_only_for_local_store(self) -> None:
+        from unittest.mock import patch
+
+        from tri.materialize import Materializer, probe_clone
+
+        if probe_clone(self.root) != "clonefile" or not hasattr(os, "O_NOFOLLOW_ANY"):
+            self.skipTest("APFS clone backend unavailable")
+
+        (self.repo / "src" / "app.txt").write_text("working copy edit\n")
+        original = Materializer._seed_base_from_donor
+        accepted = {}
+
+        def observe(materializer, stage, entries, donor):
+            seeded = original(materializer, stage, entries, donor)
+            accepted[donor] = {path.relative_to(stage).as_posix() for path in seeded.values()}
+            return seeded
+
+        workspace = self.workspace()
+        checkout = self.root / "checkout"
+        with patch.object(Materializer, "_seed_base_from_donor", observe):
+            mounted = self.tri("workspace", "mount", workspace, str(checkout))["data"]
+
+        self.assertEqual(mounted["materialization"]["backend"], "clone")
+        if os.environ.get("TRI_DATABASE_URL") or os.environ.get("TRI_OBJECT_STORE"):
+            self.assertEqual(accepted, {})
+        else:
+            self.assertEqual(accepted, {self.repo.resolve(): {"README.md", "deps.lock"}})
+        self.assertEqual((checkout / "src" / "app.txt").read_text(), "one\n")
+        self.assertEqual((self.repo / "src" / "app.txt").read_text(), "working copy edit\n")
+
+    @unittest.skipUnless(sys.platform == "darwin" and hasattr(os, "O_NOFOLLOW_ANY"), "APFS Git donor check")
+    @unittest.skipIf(os.environ.get("TRI_DATABASE_URL") or os.environ.get("TRI_OBJECT_STORE"), "local checkout cache")
+    def test_batch_prepares_only_a_matching_committed_checkout(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from benchmarks.fanout import make_fixture
+        from tri import cli
+        from tri.materialize import Materializer, probe_clone
+
+        root = self.root.resolve()
+        if probe_clone(root) != "clonefile":
+            self.skipTest("APFS clone backend unavailable")
+        repo = root / "git-donor"
+        make_fixture(repo, source_files=256, file_size=256, dep_files=1, dep_file_size=256)
+        tracked = Path("src/mod0/file0.txt")
+        committed = (repo / tracked).read_bytes()
+        original = Materializer.ensure_base
+        seed = Materializer._seed_base_from_donor
+        observe = cli.observe_import_checkout
+
+        def batch(target: Path) -> dict:
+            return {"commands": [
+                {"argv": ["import", str(repo), "--name", "unmounted"]},
+                {"argv": ["import", str(repo), "--name", "mounted"]},
+                {"argv": ["workspace", "create", "mounted", "--from", "main"], "as": "work"},
+                {"argv": ["workspace", "mount", "${work.data.id}", str(target)]},
+            ]}
+
+        for scenario in ("clean", "local-agent", "worker-unavailable", "dirty"):
+            with self.subTest(scenario=scenario):
+                if scenario == "dirty":
+                    (repo / tracked).write_bytes(b"F" + committed[1:])
+                    (repo / "src/mod0/untracked").write_text("local file\n")
+                home = root / f"batch-store-{scenario}"
+                with patch.dict(os.environ, {"TRI_HOME": str(home)}):
+                    store = cli.Store(pack_on_close=False)
+                checkout = root / f"batch-checkout-{scenario}"
+                prepared = []
+                failed_to_start = []
+                argv = ["batch", "-"]
+                request = batch(checkout)
+                reply = StringIO()
+                if scenario == "local-agent":
+                    argv = ["mcp"]
+                    request = {
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "tri_batch", "arguments": request},
+                    }
+
+                def inspect_cache(materializer, tree_id, *args, **kwargs):
+                    prepared.append((materializer.bases / tree_id).is_dir())
+                    return original(materializer, tree_id, *args, **kwargs)
+
+                def seed_checkout(materializer, stage, entries, donor, observed=None):
+                    if scenario == "worker-unavailable" and observed is not None:
+                        failed_to_start.append(True)
+                        raise RuntimeError("can't start new thread")
+                    return seed(materializer, stage, entries, donor, observed)
+
+                def inspect_stage(materializer, repo, commit, tree, staging):
+                    self.assertEqual(staging.parent.parent, store.runs)
+                    with FileLock(staging.parent / ".holder.lock") as probe:
+                        self.assertFalse(probe.acquire(exclusive=True, blocking=False))
+                    return observe(materializer, repo, commit, tree, staging)
+
+                try:
+                    with (
+                        patch.dict(os.environ, {"TRI_HOME": str(home), "TRI_MATERIALIZE_BACKEND": "clone"}),
+                        patch.dict(sys.modules, {"tri.hybrid_source": None}),
+                        patch.object(sys, "stdin", StringIO(json.dumps(request) + "\n")),
+                        redirect_stdout(reply),
+                        patch.object(cli, "observe_import_checkout", side_effect=inspect_stage) as capture,
+                        patch.object(Materializer, "ensure_base", inspect_cache),
+                        patch.object(Materializer, "_seed_base_from_donor", seed_checkout),
+                    ):
+                        result, status = cli.execute_argv(argv, store=store)
+                    self.assertEqual(status, 0, result)
+                    if scenario == "local-agent":
+                        result = json.loads(reply.getvalue())["result"]["structuredContent"]
+                        self.assertTrue(result["ok"], result)
+                    self.assertEqual(capture.call_count, 1)
+                    self.assertEqual(prepared, [scenario in ("clean", "local-agent")])
+                    self.assertEqual(len(failed_to_start), int(scenario == "worker-unavailable"))
+                    self.assertEqual((checkout / tracked).read_bytes(), committed)
+                    self.assertFalse((checkout / "src/mod0/untracked").exists())
+                    self.assertFalse(list(store.runs.glob(".import-*")))
+                finally:
+                    store.close()
+
 
 class GcTests(TriHarness):
     files = {"README.md": "hello\n", "deps.lock": "v1\n"}
@@ -866,6 +1425,36 @@ class GcTests(TriHarness):
         self.assertFalse(plan["applied"])
         self.assertGreaterEqual(plan["plan"]["blobs"]["count"], 1)
         self.assertTrue(blob.exists())
+
+    def test_gc_clears_inline_content_and_later_write_restores_blob(self) -> None:
+        import base64
+
+        from tri.cli import Store, TriError
+
+        data = b"inline but not referenced\n"
+        store = Store()
+        try:
+            with store.conn:
+                blob = store.put_blob(data, inline_data=base64.b64encode(data).decode("ascii"))
+                store.conn.execute(
+                    "UPDATE blobs SET last_referenced_at = ? WHERE id = ?",
+                    ("2000-01-01T00:00:00Z", blob["id"]),
+                )
+        finally:
+            store.close()
+        self.tri("gc", "--apply", "--retention-days", "0", "--grace-seconds", "0", "--unsafe-no-grace")
+        store = Store()
+        try:
+            self.assertIsNone(store.row("SELECT inline_data FROM blobs WHERE id = ?", (blob["id"],))["inline_data"])
+            with self.assertRaises(TriError) as raised:
+                store.read_blob(blob["id"])
+            self.assertEqual(raised.exception.diagnostic["code"], "content_purged")
+            with store.conn:
+                self.assertEqual(store.put_blob(data)["id"], blob["id"])
+            store._blob_cache.clear()
+            self.assertEqual(store.read_blob(blob["id"]), data)
+        finally:
+            store.close()
 
     def test_gc_purges_discarded_workspace_content_after_retention(self) -> None:
         ws, blob = self.discarded_workspace_with("only in a discarded workspace " * 20)
@@ -1399,6 +1988,98 @@ class ServeAndDoctorTests(TriHarness):
 
 
 class StoreOpenConcurrencyTests(unittest.TestCase):
+    @unittest.skipIf(os.environ.get("TRI_DATABASE_URL"), "exercises SQLite file packing")
+    def test_packing_preserves_committed_wal_while_a_reader_is_open(self) -> None:
+        from contextlib import closing
+        import sqlite3
+        from unittest.mock import patch
+
+        from tri.cli import Store
+
+        settings = {"TRI_SQLITE_JOURNAL": "WAL", "TRI_SQLITE_SYNCHRONOUS": "FULL"}
+        query = "SELECT value FROM store_meta WHERE key = 'pack-proof'"
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {**settings, "TRI_HOME": home}):
+            store = Store(Path(home), pack_on_close=True)
+            store.conn.execute("PRAGMA busy_timeout=100")
+            with store.conn:
+                store.conn.execute("INSERT INTO store_meta (key, value) VALUES ('pack-proof', 'before')")
+            with closing(sqlite3.connect(store.db_path, isolation_level=None)) as reader:
+                try:
+                    reader.execute("BEGIN")
+                    self.assertEqual(reader.execute(query).fetchone()[0], "before")
+                    with store.conn:
+                        store.conn.execute("UPDATE store_meta SET value = 'after' WHERE key = 'pack-proof'")
+                finally:
+                    store.close()
+                self.assertTrue(store.db_path.is_file())
+                self.assertFalse(store.packed_db_path.exists())
+                self.assertEqual(reader.execute(query).fetchone()[0], "before")
+
+            with closing(Store(Path(home), pack_on_close=True)) as reopened:
+                self.assertEqual(reopened.conn.execute(query).fetchone()[0], "after")
+                self.assertEqual(reopened.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertTrue(store.packed_db_path.is_file())
+            self.assertFalse(store.db_path.exists())
+            with closing(Store(Path(home), pack_on_close=False)) as restored:
+                self.assertEqual(restored.conn.execute(query).fetchone()[0], "after")
+
+    @unittest.skipUnless(POSIX, "requires file and directory fsync")
+    @unittest.skipIf(os.environ.get("TRI_DATABASE_URL"), "exercises SQLite file packing")
+    def test_packing_keeps_the_committed_database_if_publication_cannot_sync(self) -> None:
+        from contextlib import closing
+        import stat
+        from unittest.mock import patch
+
+        from tri.cli import Store
+
+        sync = os.fsync
+        for fail_directory in (False, True):
+            with self.subTest(fail_directory=fail_directory), tempfile.TemporaryDirectory() as home:
+                settings = {"TRI_HOME": home, "TRI_SQLITE_JOURNAL": "DELETE", "TRI_SQLITE_SYNCHRONOUS": "FULL"}
+                with patch.dict(os.environ, settings):
+                    store = Store(pack_on_close=True)
+                    with store.conn:
+                        store.conn.execute("INSERT INTO store_meta (key, value) VALUES ('pack-proof', 'committed')")
+
+                    def fail_sync(fd: int) -> None:
+                        if stat.S_ISDIR(os.fstat(fd).st_mode) == fail_directory:
+                            raise OSError("injected archive sync failure")
+                        sync(fd)
+
+                    with patch.object(os, "fsync", fail_sync):
+                        store.close()
+                    self.assertTrue(store.db_path.is_file())
+                    with closing(Store(pack_on_close=False)) as reopened:
+                        self.assertEqual(reopened.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                        self.assertEqual(reopened.conn.execute("SELECT value FROM store_meta WHERE key='pack-proof'").fetchone()[0], "committed")
+
+    @unittest.skipIf(os.environ.get("TRI_DATABASE_URL"), "exercises SQLite file packing")
+    def test_automatic_packing_skips_reading_database_over_limit(self) -> None:
+        from unittest.mock import patch
+
+        from tri.cli import Store
+
+        original_read = Path.read_bytes
+        read_paths = []
+
+        def track_read(path):
+            read_paths.append(path)
+            return original_read(path)
+
+        settings = {"TRI_SQLITE_PACK": "auto", "TRI_SQLITE_PACK_MAX_BYTES": "1"}
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, settings):
+            store = Store(Path(home))
+            try:
+                self.assertGreater(store.db_path.stat().st_size, 1)
+                store.packed_db_path.write_bytes(b"stale packed copy")
+            finally:
+                with patch.object(Path, "read_bytes", track_read):
+                    store.close()
+
+            self.assertNotIn(store.db_path, read_paths)
+            self.assertTrue(store.db_path.is_file())
+            self.assertFalse(store.packed_db_path.exists())
+
     @unittest.skipIf(os.environ.get("TRI_DATABASE_URL"), "exercises SQLite file packing and raw SQLite connections")
     def test_opening_a_packed_store_never_waits_for_long_lived_stores(self) -> None:
         import subprocess

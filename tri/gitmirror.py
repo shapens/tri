@@ -155,12 +155,6 @@ def commit_info(git_dir: Path, sha: str) -> CommitInfo:
     return CommitInfo(sha, tree, name, email, date, message.strip())
 
 
-def blob_oid(data: bytes) -> str:
-    import hashlib
-
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-
-
 _UNSAFE_IDENT = re.compile(r"[<>\n\r]")
 
 

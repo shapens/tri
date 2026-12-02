@@ -46,15 +46,6 @@ class TriCliTests(unittest.TestCase):
         self.env["TRI_HOME"] = str(self.root / "tri-home")
 
     def tearDown(self) -> None:
-        for path in sorted(self.root.rglob("*"), reverse=True):
-            try:
-                path.chmod(0o700 if path.is_dir() else 0o600)
-            except OSError:
-                pass
-        try:
-            self.root.chmod(0o700)
-        except OSError:
-            pass
         self.tmp.cleanup()
 
     def tri(self, *args: str, ok: bool = True) -> dict:
@@ -558,6 +549,117 @@ class TriCliTests(unittest.TestCase):
         self.assertEqual(inspected_blob_object["data"]["object_type"], "blob")
         self.assertEqual(inspected_blob_object["data"]["resolved_schema"], "tri.blob.inspect")
         self.assertEqual(imported["data"]["files"], len(git_files))
+
+    def test_git_import_checks_the_exported_tree_and_falls_back_for_quoted_paths(self) -> None:
+        from tri.gitimport import parse_export, read_git_tree
+
+        def refs():
+            return subprocess.check_output(["git", "show", "-s", "--format=%H %T", "HEAD"], cwd=self.repo, text=True).split()
+
+        commit, tree = refs()
+        records, blobs = read_git_tree(self.repo, commit, tree)
+        contents = {path: blobs[oid] for path, _, oid in records}
+        self.assertEqual(contents, {"README.md": b"hello\n", "src/app.txt": b"one\n"})
+        self.assertIsNone(read_git_tree(self.repo, commit, "0" * len(tree)))
+        raw = subprocess.check_output(
+            ["git", "fast-export", "--full-tree", "--show-original-ids", "--max-count=1", commit],
+            cwd=self.repo,
+        )
+        self.assertIsNone(parse_export(raw.replace(b"hello\n", b"jello\n", 1), commit, tree))
+
+        name = "src/résumé.txt"
+        (self.repo / name).write_text("quoted path\n")
+        subprocess.run(["git", "config", "core.quotePath", "true"], cwd=self.repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "quoted path"], cwd=self.repo, check=True)
+        self.assertIsNone(read_git_tree(self.repo, *refs()))
+        snapshot = self.import_project()["data"]["snapshot"]["id"]
+        self.assertEqual(self.tri("files", "read", snapshot, name)["data"]["text"], "quoted path\n")
+
+    def test_git_import_waits_for_local_blob_writes_before_publishing(self) -> None:
+        import hashlib
+        from unittest.mock import patch
+
+        from tri.cli import execute_argv, write_blob_file
+
+        files = {f"src/file-{index}.txt": f"content {index}\n".encode() for index in range(65)}
+        files["src/duplicate.txt"] = files["src/file-0.txt"]
+        files["src/file-64.txt"] = hashlib.shake_256(b"large loose blob").digest(4096)
+        for path, data in files.items():
+            (self.repo / path).write_bytes(data)
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "many objects"], cwd=self.repo, check=True)
+        command = ["import", str(self.repo), "--name", "app"]
+
+        def fail_one_write(path, data):
+            if data == files["src/file-64.txt"]:
+                raise OSError("injected blob write failure")
+            return write_blob_file(path, data)
+
+        with patch.dict(os.environ, {"TRI_HOME": self.env["TRI_HOME"]}):
+            store = Store()
+            try:
+                with patch("tri.cli.write_blob_file", side_effect=fail_one_write):
+                    with self.assertRaisesRegex(OSError, "injected blob write failure"):
+                        execute_argv(command, store=store)
+                self.assertEqual(store.row("SELECT COUNT(*) FROM projects", ())[0], 0)
+                self.assertEqual(store.row("SELECT COUNT(*) FROM blobs", ())[0], 0)
+                output, status = execute_argv(command, store=store)
+                self.assertEqual(status, 0, output)
+                snapshot = output["data"]["snapshot"]["id"]
+            finally:
+                store.close()
+            self.repo.rename(self.root / "original-repo")
+            reopened = Store()
+            try:
+                entries = reopened.load_snapshot_tree(snapshot)
+                for path, data in files.items():
+                    self.assertEqual(reopened.read_blob(entries[path]["blob"]), data)
+                self.assertEqual(entries["src/file-0.txt"]["blob"], entries["src/duplicate.txt"]["blob"])
+            finally:
+                reopened.close()
+
+    def test_first_git_import_rolls_back_prepared_blobs_with_project(self) -> None:
+        from unittest.mock import patch
+
+        from tri.cli import execute_argv
+
+        contents = {f"src/inline-{index}.txt": f"verified contents {index}\n".encode() for index in range(65)}
+        for relative, data in contents.items():
+            (self.repo / relative).write_bytes(data)
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "many small blobs"], cwd=self.repo, check=True)
+
+        argv = ["import", str(self.repo), "--name", "app"]
+        with patch.dict(os.environ, {"TRI_HOME": self.env["TRI_HOME"], "TRI_DATABASE_URL": "", "TRI_OBJECT_STORE": ""}):
+            store = Store(pack_on_close=False)
+            try:
+                def interrupt_publication(*args, **kwargs):
+                    self.assertTrue(store.conn.in_transaction)
+                    self.assertEqual(store.row("SELECT COUNT(*) FROM blobs WHERE inline_data IS NOT NULL", ())[0], len(contents) + 2)
+                    raise TriError("internal_error", "Injected publication failure.")
+
+                with patch.object(store, "put_blob", side_effect=AssertionError("used the per-blob writer")):
+                    with patch.object(store, "create_snapshot", side_effect=interrupt_publication):
+                        failed, status = execute_argv(argv, store=store)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(failed["diagnostics"][0]["message"], "Injected publication failure.")
+                    self.assertEqual(store.row("SELECT COUNT(*) FROM projects", ())[0], 0)
+                    self.assertEqual(store.row("SELECT COUNT(*) FROM blobs", ())[0], 0)
+                    output, status = execute_argv(argv, store=store)
+                    self.assertEqual(status, 0, output)
+                snapshot = output["data"]["snapshot"]["id"]
+            finally:
+                store.close()
+
+            self.repo.rename(self.root / "original-git")
+            reopened = Store(pack_on_close=False)
+            try:
+                entries = reopened.load_snapshot_tree(snapshot)
+                for path, data in contents.items():
+                    self.assertEqual(reopened.read_blob(entries[path]["blob"]), data)
+            finally:
+                reopened.close()
 
     @unittest.skipIf(sys.platform == "win32", "symlink behavior differs on Windows")
     def test_import_preserves_symlink_targets_without_following(self) -> None:

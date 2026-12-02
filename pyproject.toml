@@ -28,6 +28,7 @@ tri-bench-serving = "benchmarks.serving:main"
 include = ["tri*", "benchmarks*"]
 
 [tool.setuptools.package-data]
+tri = ["_apfs_native.c"]
 benchmarks = [
   "workflow/scenarios/*.json",
   "tasks/*/task.toml",
