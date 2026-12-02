@@ -6165,10 +6165,6 @@ TASK_TRANSITIONS: dict[str, set[str]] = {
 TASK_RUN_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 
 
-def task_project_id(store: Store, task: sqlite3.Row) -> str:
-    return task["project_id"]
-
-
 def changeset_task_id(store: Store, cs: sqlite3.Row) -> str | None:
     if cs["task_run_id"]:
         run = store.row("SELECT task_id FROM task_runs WHERE id = ?", (cs["task_run_id"],))
@@ -9917,6 +9913,8 @@ def resolve_run_job(store: Store, job_id: str) -> sqlite3.Row:
 def require_job_claim(job: sqlite3.Row, actor: str) -> None:
     if job["status"] != "claimed" or job["runner_actor"] != actor:
         raise TriError("policy_denied", "This run job is not claimed by this runner.", object=job["id"], status=job["status"])
+    if not job["lease_expires_at"] or job["lease_expires_at"] <= utcnow():
+        raise TriError("policy_denied", "This run job's claim lease has expired.", object=job["id"], reason="claim_expired")
 
 
 def enqueue_run_job(store: Store, ws: sqlite3.Row, cmd: list[str], *, actor: str, sparse: list[str], timeout: float | None, secret_lease_ids: list[str] | None = None) -> sqlite3.Row:
@@ -9939,15 +9937,22 @@ def enqueue_run_job(store: Store, ws: sqlite3.Row, cmd: list[str], *, actor: str
 
 
 def requeue_expired_run_jobs(store: Store) -> int:
-    expiring = store.rows("SELECT * FROM run_jobs WHERE status = 'claimed' AND lease_expires_at < ?", (utcnow(),))
+    cutoff = utcnow()
+    condition = "status = 'claimed' AND lease_expires_at <= ?"
+    expiring = store.rows(f"SELECT * FROM run_jobs WHERE {condition} ORDER BY id", (cutoff,))
     if not expiring:
         return 0
+    count = 0
     with store.conn:
-        runner_secrets.expire_claims(store, expiring)
-        return store.conn.execute(
-            "UPDATE run_jobs SET status = 'queued', runner_actor = NULL, claimed_at = NULL, lease_expires_at = NULL WHERE status = 'claimed' AND lease_expires_at < ?",
-            (utcnow(),),
-        ).rowcount
+        for job in expiring:
+            update = store.conn.execute(
+                f"UPDATE run_jobs SET status = 'queued', runner_actor = NULL, claimed_at = NULL, lease_expires_at = NULL WHERE id = ? AND {condition}",
+                (job["id"], cutoff),
+            )
+            if update.rowcount == 1:
+                runner_secrets.expire_claims(store, [job])
+                count += 1
+    return count
 
 
 def wait_for_run_job(store: Store, job_id: str, wait_seconds: float) -> sqlite3.Row:
@@ -10026,6 +10031,19 @@ def cmd_runner_complete(store: Store, args: argparse.Namespace, command: list[st
         result = json.loads(args.result)
     except json.JSONDecodeError as exc:
         raise TriError("invalid_command", f"Invalid runner result JSON: {exc.msg}") from None
+    with store.conn:
+        # Serialize completion against reclaim and duplicate result submission.
+        locked = store.conn.execute(
+            "UPDATE run_jobs SET status = status WHERE id = ? AND status = 'claimed' AND runner_actor = ? AND claimed_at = ? AND lease_expires_at = ?",
+            (job["id"], args.actor, job["claimed_at"], job["lease_expires_at"]),
+        )
+        if locked.rowcount != 1:
+            raise TriError("policy_denied", "This run job's claim has changed.", object=job["id"])
+        require_job_claim(job, args.actor)
+        return complete_claimed_run_job(store, job, result, args.actor, command, start)
+
+
+def complete_claimed_run_job(store: Store, job: sqlite3.Row, result: dict[str, Any], actor: str, command: list[str], start: float) -> dict[str, Any]:
     ws = store.get_workspace(job["workspace_id"])
     before = job["before_snapshot_id"]
     before_entries = store.load_snapshot_tree(before)
@@ -10060,51 +10078,50 @@ def cmd_runner_complete(store: Store, args: argparse.Namespace, command: list[st
     stale = None
     events: list[str] = []
     file_change_ops: list[str] = []
-    with store.conn:
-        if paths:
-            current = store.row("SELECT head_snapshot_id FROM workspaces WHERE id = ?", (ws["id"],))["head_snapshot_id"]
-            if current != before:
-                stale = TriError("stale_workspace_head", "Workspace head changed while the remote run was executing; its file changes were not imported.", object=ws["id"], expected=before, actual=current, paths=paths, retryable=True).diagnostic
-            else:
-                snapshot = store.create_snapshot(ws["project_id"], after_entries, parents=[before], source="workspace", actor=job["actor"], metadata={"workspace": ws["id"], "operation": "run_file_changes", "runner": args.actor, "job": job["id"]})
-                op_id = new_id("op")
-                store.conn.execute(
-                    "INSERT INTO operations (id, workspace_id, actor, kind, input_snapshot_id, output_snapshot_id, path_set_json, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (op_id, ws["id"], job["actor"], "run_file_changes", before, snapshot["id"], dumps(paths), dumps({"command": cmd, "runner": args.actor, "job": job["id"]}), utcnow()),
-                )
-                store.conn.execute("UPDATE workspaces SET head_snapshot_id = ?, updated_at = ? WHERE id = ? AND head_snapshot_id = ?", (snapshot["id"], utcnow(), ws["id"], before))
-                events.append(store.create_event(kind="workspace.run_file_changes", actor=job["actor"], project_id=ws["project_id"], workspace_id=ws["id"], object_refs={"operation": op_id, "snapshot": snapshot["id"], "paths": paths, "runner": args.actor}))
-                after = snapshot["id"]
-                file_change_ops.append(op_id)
-        status = "stale" if stale else ("passed" if exit_status == 0 else "failed")
-        stdout_artifact = write_artifact(store, "stdout", f"{check_id}-stdout.txt", stdout_bytes, labels=[])
-        stderr_artifact = write_artifact(store, "stderr", f"{check_id}-stderr.txt", stderr_bytes, labels=[])
-        environment_policy = check_environment_policy([{"id": grant["lease"]} for grant in grants], {grant["env"]: "" for grant in grants})
-        environment_policy["sandbox"] = result.get("sandbox") or {"kind": "unknown", "isolated": False}
-        environment_policy["runner"] = args.actor
-        materialized_directory = {"mode": "remote_runner", "runner": args.actor, "job": job["id"], "input_snapshot": before, "output_snapshot": after, "sparse_paths": loads(job["sparse_paths_json"], []), "materialized_files": len(visible), "secret_bearing_writes_skipped": len(secret_writes)}
-        store.conn.execute(
-            """
-            INSERT INTO check_runs (
-              id, workspace_id, changeset_id, task_run_id, rerun_of, actor, status, runner, command_json,
-              snapshot_before, snapshot_after, exit_status, duration_ms, logs_json,
-              artifacts_json, secret_leases_json, materialized_directory_json, environment_policy_json,
-              file_changes_json, cost_json, assumptions_json, reproducibility, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                check_id, ws["id"], None, None, None, job["actor"], status, f"remote:{args.actor}", dumps(cmd),
-                before, after, exit_status, duration_ms, dumps({"stdout": stdout_artifact, "stderr": stderr_artifact}),
-                dumps([stdout_artifact, stderr_artifact]), dumps([grant["lease"] for grant in grants]), dumps(materialized_directory), dumps(environment_policy),
-                dumps(file_change_ops), dumps(local_check_cost(cmd, duration_ms, stdout_bytes, stderr_bytes)), dumps([]),
-                "not_imported_stale_workspace_head" if stale else "remote_replayable", utcnow(),
-            ),
-        )
-        store.conn.execute("UPDATE run_jobs SET status = ?, check_id = ?, completed_at = ? WHERE id = ?", ("completed" if status == "passed" else "failed", check_id, utcnow(), job["id"]))
-        events.append(store.create_event(kind="check.completed", actor=job["actor"], project_id=ws["project_id"], workspace_id=ws["id"], object_refs={"check": check_id, "status": status, "runner": args.actor, "job": job["id"]}, input_fingerprints={"snapshot": before}, output_fingerprints={"snapshot": after}))
-        events += runner_secrets.release(store, job, actor=args.actor)
+    if paths:
+        current = store.row("SELECT head_snapshot_id FROM workspaces WHERE id = ?", (ws["id"],))["head_snapshot_id"]
+        if current != before:
+            stale = TriError("stale_workspace_head", "Workspace head changed while the remote run was executing; its file changes were not imported.", object=ws["id"], expected=before, actual=current, paths=paths, retryable=True).diagnostic
+        else:
+            snapshot = store.create_snapshot(ws["project_id"], after_entries, parents=[before], source="workspace", actor=job["actor"], metadata={"workspace": ws["id"], "operation": "run_file_changes", "runner": actor, "job": job["id"]})
+            op_id = new_id("op")
+            store.conn.execute(
+                "INSERT INTO operations (id, workspace_id, actor, kind, input_snapshot_id, output_snapshot_id, path_set_json, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (op_id, ws["id"], job["actor"], "run_file_changes", before, snapshot["id"], dumps(paths), dumps({"command": cmd, "runner": actor, "job": job["id"]}), utcnow()),
+            )
+            store.conn.execute("UPDATE workspaces SET head_snapshot_id = ?, updated_at = ? WHERE id = ? AND head_snapshot_id = ?", (snapshot["id"], utcnow(), ws["id"], before))
+            events.append(store.create_event(kind="workspace.run_file_changes", actor=job["actor"], project_id=ws["project_id"], workspace_id=ws["id"], object_refs={"operation": op_id, "snapshot": snapshot["id"], "paths": paths, "runner": actor}))
+            after = snapshot["id"]
+            file_change_ops.append(op_id)
+    status = "stale" if stale else ("passed" if exit_status == 0 else "failed")
+    stdout_artifact = write_artifact(store, "stdout", f"{check_id}-stdout.txt", stdout_bytes, labels=[])
+    stderr_artifact = write_artifact(store, "stderr", f"{check_id}-stderr.txt", stderr_bytes, labels=[])
+    environment_policy = check_environment_policy([{"id": grant["lease"]} for grant in grants], {grant["env"]: "" for grant in grants})
+    environment_policy["sandbox"] = result.get("sandbox") or {"kind": "unknown", "isolated": False}
+    environment_policy["runner"] = actor
+    materialized_directory = {"mode": "remote_runner", "runner": actor, "job": job["id"], "input_snapshot": before, "output_snapshot": after, "sparse_paths": loads(job["sparse_paths_json"], []), "materialized_files": len(visible), "secret_bearing_writes_skipped": len(secret_writes)}
+    store.conn.execute(
+        """
+        INSERT INTO check_runs (
+          id, workspace_id, changeset_id, task_run_id, rerun_of, actor, status, runner, command_json,
+          snapshot_before, snapshot_after, exit_status, duration_ms, logs_json,
+          artifacts_json, secret_leases_json, materialized_directory_json, environment_policy_json,
+          file_changes_json, cost_json, assumptions_json, reproducibility, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            check_id, ws["id"], None, None, None, job["actor"], status, f"remote:{actor}", dumps(cmd),
+            before, after, exit_status, duration_ms, dumps({"stdout": stdout_artifact, "stderr": stderr_artifact}),
+            dumps([stdout_artifact, stderr_artifact]), dumps([grant["lease"] for grant in grants]), dumps(materialized_directory), dumps(environment_policy),
+            dumps(file_change_ops), dumps(local_check_cost(cmd, duration_ms, stdout_bytes, stderr_bytes)), dumps([]),
+            "not_imported_stale_workspace_head" if stale else "remote_replayable", utcnow(),
+        ),
+    )
+    store.conn.execute("UPDATE run_jobs SET status = ?, check_id = ?, completed_at = ? WHERE id = ?", ("completed" if status == "passed" else "failed", check_id, utcnow(), job["id"]))
+    events.append(store.create_event(kind="check.completed", actor=job["actor"], project_id=ws["project_id"], workspace_id=ws["id"], object_refs={"check": check_id, "status": status, "runner": actor, "job": job["id"]}, input_fingerprints={"snapshot": before}, output_fingerprints={"snapshot": after}))
+    events += runner_secrets.release(store, job, actor=actor)
     warnings = [{"code": "secret_in_output", "severity": "warning", "message": "The job wrote a leased secret value into files; those writes were not imported.", "retryable": False, "count": len(secret_writes)}] if secret_writes else []
-    return envelope("tri.check.inspect", command, actor=args.actor, start=start, ok=stale is None, events=events, diagnostics=[stale] if stale else [], warnings=warnings, data=check_view(store, check_id, actor=job["actor"]))
+    return envelope("tri.check.inspect", command, actor=actor, start=start, ok=stale is None, events=events, diagnostics=[stale] if stale else [], warnings=warnings, data=check_view(store, check_id, actor=job["actor"]))
 
 
 def cmd_runner_jobs(store: Store, args: argparse.Namespace, command: list[str], start: float) -> dict[str, Any]:
