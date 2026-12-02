@@ -170,6 +170,23 @@ The task benchmark records:
 
 Use `--keep-workdir` with either runner when debugging generated repositories or task workdirs.
 
+## Checkout Startup Benchmark
+
+Run `python3 -m benchmarks.checkout_startup --rounds 5 --checkouts 12` on
+macOS with `git-coworktree` on `PATH`. The benchmark times pairs back-to-back
+on fresh APFS volumes and alternates which tool goes first. Both tools
+start with the same committed fixture and install the same dependencies once.
+The cold measurement includes Tri's Git import and environment setup or
+`git-coworktree`'s dependency installation and first worktree. Subsequent
+checkouts reuse dependencies. Each checkout must pass the same edit-and-check
+validation. After measuring time and disk, the benchmark verifies each retained
+source edit and checks that a dependency edit stays in its own checkout. The
+command records the fixture sizes, the comparison binary's
+SHA-256, raw samples, paired medians, ambient load, and allocated disk bytes.
+It reports the first warm checkout separately from the median of all warm
+checkouts. Use the same comparison binary SHA-256 when repeating a run.
+Disk samples wait for Tri's installer checkout cleanup and flag any timeout.
+
 ## Virtual Checkout Benchmark
 
 `tri-bench-virtual` (`benchmarks/virtual.py`) measures time to first read and bytes fetched for a full checkout, a `--paths` partial checkout of one package, and a `--virtual` FUSE view (Linux only), through the local store and through a loopback `tri serve` with an empty per-machine cache. Defaults: `--files 50000` x `--file-size 1024` in `--packages 200`; `--modes full,paths,virtual`, `--transports local,remote`. For the view it also times a walk of one whole package and reports how many bytes that fetched. Results are written to `benchmark-results/virtual-<timestamp>/` (gitignored; pass `--output-dir` to choose).
@@ -177,6 +194,10 @@ Use `--keep-workdir` with either runner when debugging generated repositories or
 ## Serving Benchmark
 
 `tri-bench-serving` measures requests per second and p50/p99 latency through the HTTP API for files read, files write, workspace create, and changeset propose at 1, 8, and 32 concurrent authenticated clients, comparing `tri serve` with `tri-server` (the Go front server over persistent Python workers). Build the server first (`cd native/tri-server && go build -o tri-server .`).
+
+## Sparse Tree Lookup Benchmark
+
+`python -m benchmarks.tree_lookup --files 50000 --samples 21` prints median elapsed times for a one-file read, a stat, and a fetch of up to 32 files from one directory through the embedded CLI. The fixture uses one directory per 250 files. Each sample opens a fresh SQLite connection, with one untimed warm-up per command. The [verification audit](../docs/verification.md) records the baseline revision and results.
 
 ```sh
 tri-bench-serving --output benchmark-results/serving                  # default SQLite journal (WAL for serve/worker)
