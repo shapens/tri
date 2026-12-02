@@ -7,6 +7,7 @@ import copy
 import difflib
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
@@ -4361,9 +4362,14 @@ def patch_for_path(store: Store, path: str, old_entry: dict[str, Any] | None, ne
     new_bytes = store.read_blob(new_entry["blob"]) if new_entry else b""
     if b"\0" in old_bytes or b"\0" in new_bytes:
         return None
-    old_lines = old_bytes.decode(errors="replace").splitlines(keepends=True)
-    new_lines = new_bytes.decode(errors="replace").splitlines(keepends=True)
+    old_lines = io.StringIO(old_bytes.decode(errors="replace"), newline="\n").readlines()
+    new_lines = io.StringIO(new_bytes.decode(errors="replace"), newline="\n").readlines()
     chunks = [f"diff --git a/{path} b/{path}\n"]
+    if old_entry is not None and new_entry is not None:
+        old_mode = old_entry.get("mode", "100644")
+        new_mode = new_entry.get("mode", "100644")
+        if {old_mode, new_mode} == {"100644", "100755"}:
+            chunks.extend([f"old mode {old_mode}\n", f"new mode {new_mode}\n"])
     if old_entry is None:
         chunks.append(f"new file mode {new_entry.get('mode', '100644') if new_entry else '100644'}\n")
         old_label = "/dev/null"
@@ -4374,9 +4380,10 @@ def patch_for_path(store: Store, path: str, old_entry: dict[str, Any] | None, ne
         new_label = "/dev/null"
     else:
         new_label = f"b/{path}"
-    chunks.extend(difflib.unified_diff(old_lines, new_lines, fromfile=old_label, tofile=new_label))
-    if chunks and not chunks[-1].endswith("\n"):
-        chunks[-1] += "\n"
+    for line in difflib.unified_diff(old_lines, new_lines, fromfile=old_label, tofile=new_label):
+        chunks.append(line)
+        if not line.endswith("\n"):
+            chunks.append("\n\\ No newline at end of file\n")
     return "".join(chunks)
 
 
