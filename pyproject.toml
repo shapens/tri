@@ -15,6 +15,9 @@ Homepage = "https://github.com/shapens/tri"
 Repository = "https://github.com/shapens/tri"
 Issues = "https://github.com/shapens/tri/issues"
 
+[project.optional-dependencies]
+verification = ["coverage>=7.10,<8", "hypothesis>=6,<7", "z3-solver>=4.13,<6"]
+
 [project.scripts]
 tri = "tri.cli:main"
 tri-bench = "benchmarks.agentic:main"
@@ -37,3 +40,13 @@ benchmarks = [
   "tasks/*/tests/test.sh",
   "tasks/*/solution/solve.sh",
 ]
+
+[tool.coverage.run]
+branch = true
+source = ["tri"]
+relative_files = true
+patch = ["subprocess"]
+sigterm = true
+
+[tool.coverage.report]
+precision = 2

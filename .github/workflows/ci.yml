@@ -273,6 +273,46 @@ jobs:
       - name: Regenerate and compare contracts/v0
         run: python -m tri.contracts --check
 
+  verification:
+    name: generated regressions, invariant models, and coverage
+    runs-on: ubuntu-latest
+    env:
+      TRI_CONFORMANCE_NATIVE: ${{ github.workspace }}/native/tri-server/tri-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Configure git identity for fixture repos
+        run: |
+          git config --global user.email ci@example.com
+          git config --global user.name "Tri CI"
+      - name: Install verification tools
+        run: python -m pip install -e '.[verification]'
+      - name: Build native server
+        working-directory: native/tri-server
+        run: go build -o tri-server .
+      - name: Python suite with branch coverage
+        run: python -m coverage run -m unittest discover -s tests -v
+      - name: Report coverage
+        if: ${{ !cancelled() }}
+        run: |
+          python -m coverage combine
+          python -m coverage report
+          python -m coverage json -o python-coverage.json
+      - name: Native worker-frame fuzzing
+        working-directory: native/tri-server
+        run: go test -run '^$' -fuzz '^FuzzFrameRoundTrip$' -fuzztime 10s
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: python-coverage
+          path: python-coverage.json
+
   native-server:
     name: tri-server (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

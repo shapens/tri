@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -161,6 +162,38 @@ func TestHealthAliasesReportWorkerStoreFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzFrameRoundTrip(f *testing.F) {
+	f.Add([]byte("text\nwith newlines"), []byte{0x00, 0xff})
+	f.Add([]byte{}, []byte{})
+	f.Fuzz(func(t *testing.T, first, second []byte) {
+		if len(first)+len(second) > 64*1024 {
+			t.Skip()
+		}
+		var stream bytes.Buffer
+		frames := [][]byte{first, second}
+		for index, body := range frames {
+			header := map[string]any{"id": index, "length": len(body)}
+			if err := writeFrame(&stream, header, body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reader := bufio.NewReader(&stream)
+		for index, expected := range frames {
+			var header struct {
+				ID     int `json:"id"`
+				Length int `json:"length"`
+			}
+			body, err := readFrame(reader, &header)
+			if err != nil || header.ID != index || header.Length != len(expected) || !bytes.Equal(body, expected) {
+				t.Fatalf("frame %d did not round-trip: header=%+v, err=%v", index, header, err)
+			}
+		}
+		if _, err := reader.ReadByte(); err != io.EOF {
+			t.Fatalf("expected EOF after both frames, got %v", err)
+		}
+	})
 }
 
 func TestTokenAuthorityFollowsFileEdits(t *testing.T) {

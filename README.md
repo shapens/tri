@@ -117,6 +117,7 @@ Benchmarks live under `benchmarks/` (see [benchmarks/README.md](benchmarks/READM
 | `tri-bench-contention` | 50 agents, 8 parallel, 20 shared files | 24,805 merges/hr (48/50 merged, 40 conflicts/1k) | 4,386 merges/hr git pull-rebase-push (28/50 merged) |
 | `tri-bench-serving` | 32 auth clients, 8 workers (`tri-server` WAL) | 1,960 req/s reads (p99 67 ms), 263 req/s writes | 156 req/s reads, 69 req/s writes (`tri serve`) |
 | `tri-bench-virtual` | 50,000-file tree (Linux FUSE view) | 2.0 s local / 3.1 s remote first read (1–33 KiB) | 5.9 s / 92.8 s full checkout (49 MiB) |
+| [Sparse tree lookup](docs/verification.md#sparse-file-access) | 50,000 files, embedded CLI and SQLite | 1.67 ms read, 0.90 ms stat, 4.05 ms fetch (32 files) | 555 ms read, 604 ms stat, 449 ms fetch before lazy lookup |
 
 ## Verification and Contracts
 

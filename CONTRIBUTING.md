@@ -33,3 +33,19 @@ python3 -m tri.contracts --check
 ```
 
 Any new read-shaped command must also be covered (or explicitly exempted) in `tests/test_leak_sweep.py`.
+
+## Generated tests and coverage
+
+Install the optional verification tools and run the generated properties and SMT models with the normal suite. Set `TRI_CONFORMANCE_NATIVE` to an absolute path to a built `tri-server` to include native HTTP conformance.
+
+```sh
+python3 -m pip install -e '.[verification]'
+TRI_CONFORMANCE_NATIVE="$PWD/native/tri-server/tri-server" \
+  python3 -m coverage run -m unittest discover -s tests -v
+python3 -m coverage combine
+python3 -m coverage report --show-missing
+(cd native/tri-server && go test -race -cover ./...)
+(cd native/tri-server && go test -run '^$' -fuzz '^FuzzFrameRoundTrip$' -fuzztime 10s)
+```
+
+The [verification audit](docs/verification.md) records the benchmark fixture, historical regressions, and assumptions behind the solver checks.

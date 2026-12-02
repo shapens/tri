@@ -1029,6 +1029,8 @@ Blob fields:
 
 ### Tree
 
+New snapshots reject paths that are both a file and an ancestor of another entry. Exact reads still work on older snapshots with such collisions. A materialized checkout refuses a view that includes both entries. Hierarchical snapshots resolve point reads by walking the requested directory path, and sparse fetches reuse visited nodes. [Sparse lookup benchmark](verification.md#sparse-file-access)
+
 A tree maps names to blobs, subtrees, or tombstones.
 
 Tree fields:
