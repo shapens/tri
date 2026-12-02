@@ -24,11 +24,22 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib import request
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlparse
 
 OBJECT_STORE_ENV = "TRI_OBJECT_STORE"
+
+
+def __getattr__(name: str):
+    """Load the existing HTTP exports only when a caller asks for them."""
+    if name == "request":
+        from urllib import request
+
+        return request
+    if name in ("HTTPError", "URLError"):
+        from urllib import error
+
+        return getattr(error, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class ObjectStoreError(Exception):
@@ -126,6 +137,9 @@ class S3ObjectStore(ObjectStore):
             raise ObjectStoreError(f"could not create bucket {self.bucket}", retryable=False)
 
     def _request(self, method: str, key: str, body: bytes = b"", *, path: str | None = None) -> tuple[int, bytes]:
+        from urllib import request
+        from urllib.error import HTTPError, URLError
+
         path = path or self._object_path(key)
         now = datetime.now(timezone.utc)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")

@@ -45,6 +45,10 @@ func fakeWorker(mode string) {
 		}
 		path, _ := header["path"].(string)
 		switch {
+		case mode == "store-unavailable" && (path == "/v0/health" || path == "/health"):
+			reply := []byte(`{"ok":false,"diagnostics":[{"code":"store_unavailable"}]}`)
+			writeFrame(out, map[string]any{"type": "response", "id": header["id"], "status": 503, "content_type": "application/json", "length": len(reply)}, reply)
+			continue
 		case strings.HasPrefix(path, "/slow"):
 			time.Sleep(2 * time.Second)
 		case strings.HasPrefix(path, "/crash"):
@@ -137,6 +141,25 @@ func TestEnvelopeMatchesPythonBytes(t *testing.T) {
 	}
 	if string(pythonJSON(map[string]any{"a": "\u00e9<&>\U0001F600"})) != `{"a":"\u00e9<&>\ud83d\ude00"}` {
 		t.Fatalf("ascii escaping differs: %s", pythonJSON(map[string]any{"a": "\u00e9<&>\U0001F600"}))
+	}
+}
+
+func TestHealthAliasesReportWorkerStoreFailure(t *testing.T) {
+	// The worker is up and readiness succeeds, but the store cannot be reached.
+	_, _, ts := newTestServer(t, "store-unavailable", 1, 1, NewTokenAuthority(filepath.Join(t.TempDir(), "tokens.json")), ServerConfig{})
+	status, _, _ := get(t, ts.URL+"/v0/ready", nil)
+	if status != http.StatusOK {
+		t.Fatalf("expected the worker pool to be ready, got %d", status)
+	}
+	for _, path := range []string{"/health", "/v0/health"} {
+		t.Run(path, func(t *testing.T) {
+			for _, headers := range []map[string]string{nil, {"Authorization": "Bearer tri_unknown"}} {
+				status, body, _ := get(t, ts.URL+path, headers)
+				if status != http.StatusServiceUnavailable || diagnosticCode(body) != "store_unavailable" {
+					t.Fatalf("health must report the worker's store status, got %d %v", status, body)
+				}
+			}
+		})
 	}
 }
 

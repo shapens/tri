@@ -784,6 +784,24 @@ class TriCliTests(unittest.TestCase):
         subprocess.run(["git", "apply", str(patch_path)], cwd=self.repo, check=True)
         self.assertEqual((self.repo / "assets" / "blob.bin").read_bytes(), binary_bytes)
 
+    def test_local_command_defers_loading_network_transports(self) -> None:
+        command = """
+import runpy
+import sys
+
+before = set(sys.modules)
+sys.argv = ["tri", "projects", "list"]
+runpy.run_module("tri", run_name="__main__")
+transports = {"tri.http_api", "http.server", "urllib.request", "ssl"}
+loaded = transports.intersection(set(sys.modules) - before)
+assert not loaded, sorted(loaded)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", command], cwd=ROOT, env=self.env,
+            text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(result.stdout)["data"]["projects"], [])
+
     def test_http_api_runs_agent_command_workflow(self) -> None:
         proc, port = self.start_server()
         try:

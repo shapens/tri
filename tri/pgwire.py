@@ -13,7 +13,6 @@ import hashlib
 import hmac
 import os
 import socket
-import ssl
 import struct
 from dataclasses import dataclass, field
 from typing import Any
@@ -164,6 +163,8 @@ class PgConnection:
         sock.sendall(struct.pack("!II", 8, SSL_REQUEST))
         answer = sock.recv(1)
         if answer == b"S":
+            import ssl
+
             if mode in {"verify-ca", "verify-full"}:
                 context = ssl.create_default_context(cafile=dsn["sslrootcert"])
                 context.check_hostname = mode == "verify-full"

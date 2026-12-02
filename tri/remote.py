@@ -33,18 +33,12 @@ from typing import Any
 from urllib import request
 from urllib.error import HTTPError, URLError
 
-REMOTE_ENV = "TRI_REMOTE"
 TOKEN_ENV = "TRI_TOKEN"
 TOKEN_FILE_ENV = "TRI_TOKEN_FILE"
 CACHE_ENV = "TRI_CACHE_DIR"
 LOCAL_ONLY_COMMANDS = {"serve", "auth", "mcp", "cache", "storage", "worker"}
 FETCH_CHUNK = 256
 SKIP_DIRS = {".git"}
-
-
-def remote_url() -> str | None:
-    value = os.environ.get(REMOTE_ENV, "").strip()
-    return value.rstrip("/") or None
 
 
 def remote_token() -> str | None:
