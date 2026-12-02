@@ -164,6 +164,7 @@ def stat_key(path: Path) -> list[int]:
 
 def remote_mount(client: RemoteClient, argv: list[str], workspace: str, dest: Path, paths: list[str]) -> dict[str, Any]:
     from tri.cli import envelope
+    from tri.trees import path_collision
 
     started = time.time()
     dest = dest.expanduser()
@@ -175,6 +176,8 @@ def remote_mount(client: RemoteClient, argv: list[str], workspace: str, dest: Pa
     snapshot = listing["data"]["snapshot"]
     wanted = [item for item in listing["data"]["files"] if matches(item["path"], paths)]
     by_path = {item["path"]: item for item in wanted}
+    if path_collision(by_path) is not None:
+        return error_envelope(argv, "invalid_path", "A path cannot be both a file and a directory.")
     missing = [item["path"] for item in wanted if not cache_path(item["hash"]).exists()]
     fetched_bytes = 0
     pending = list(missing)

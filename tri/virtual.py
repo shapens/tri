@@ -209,8 +209,12 @@ def counters(state_dir: Path, manifest: dict[str, Any] | None = None) -> dict[st
     vfs.request_stats(state_dir)
     data: dict[str, Any] = vfs.read_stats(state_dir)
     if manifest is not None:
-        data["view_files"] = len(manifest.get("entries", {}))
-        data["view_bytes"] = sum(int(entry.get("size") or 0) for entry in manifest.get("entries", {}).values())
+        totals = manifest.get("tree_totals")
+        if totals is None:
+            entries = manifest.get("entries", {})
+            totals = {"files": len(entries), "bytes": sum(int(entry.get("size") or 0) for entry in entries.values())}
+        data["view_files"] = totals["files"]
+        data["view_bytes"] = totals["bytes"]
     return data
 
 
@@ -231,7 +235,9 @@ def _prepare_mountpoint(root: Path, error: Any) -> Path:
     return root
 
 
-def visible_root_manifest(store: Any, ws: Any, actor: str) -> tuple[str, dict[str, dict[str, Any]], dict[str, list[str]], list[str], int]:
+def visible_root_manifest(
+    store: Any, ws: Any, actor: str,
+) -> tuple[str, dict[str, dict[str, Any]], dict[str, list[str]], list[str], int, dict[str, int]]:
     """Lazy root-only manifest built from ``list_directory_visible`` without flattening the repo."""
     from tri.cli import list_directory_visible, resolve_ref_context
 
@@ -243,25 +249,8 @@ def visible_root_manifest(store: Any, ws: Any, actor: str) -> tuple[str, dict[st
     }
     root_names = sorted([sub["name"] for sub in listing["directories"]] + [item["name"] for item in listing["files"]])
     known_dirs = ["", *[sub["path"] for sub in listing["directories"]]]
-    return snapshot, entries, {"": root_names}, known_dirs, int(listing["redacted_skipped"])
-
-
-def visible_manifest_entries(store: Any, ws: Any, actor: str) -> tuple[str, dict[str, dict[str, Any]], int]:
-    """The view's lower layer: exactly what ``files list`` shows this actor."""
-    from tri.cli import path_visibility, resolve_ref_context
-
-    snapshot, hidden = resolve_ref_context(store, ws["id"], actor=actor, action="workspace.read")
-    entries: dict[str, dict[str, Any]] = {}
-    redacted = 0
-    for path, entry in store.load_snapshot_tree(snapshot).items():
-        if not path_visibility(path, hidden)[0]:
-            redacted += 1
-            continue
-        kept = {key: entry[key] for key in ("blob", "hash", "size", "mode") if key in entry}
-        if entry.get("symlink_target") is not None:
-            kept["symlink_target"] = entry["symlink_target"]
-        entries[path] = kept
-    return snapshot, entries, redacted
+    totals = store.visible_tree_totals(snapshot, hidden)
+    return snapshot, entries, {"": root_names}, known_dirs, int(listing["redacted_skipped"]), totals
 
 
 def mount_local(store: Any, args: Any, command: list[str], start: float) -> dict[str, Any]:
@@ -285,7 +274,7 @@ def mount_local(store: Any, args: Any, command: list[str], start: float) -> dict
     root = _resolve_mountpoint(args.path, TriError)
     cli.claim_mount_path(store, root, actor=args.actor)  # may reap (and remove) a dead view first
     _prepare_mountpoint(root, TriError)
-    snapshot, entries, dirs, known_dirs, redacted = visible_root_manifest(store, ws, args.actor)
+    snapshot, entries, dirs, known_dirs, redacted, totals = visible_root_manifest(store, ws, args.actor)
     if snapshot != ws["head_snapshot_id"]:
         raise TriError("stale_materialization", "Workspace head moved while mounting; retry.", object=ws["id"], retryable=True)
     ttl_seconds = None if args.no_ttl else (args.ttl_seconds or cli.DEFAULT_MOUNT_TTL_SECONDS)
@@ -358,7 +347,7 @@ def mount_local(store: Any, args: Any, command: list[str], start: float) -> dict
             "foreground": bool(args.foreground),
             "auto_unmount": ready.get("auto_unmount"),
             "redacted_entries": redacted,
-            "counters": counters(state_dir, {"entries": entries}),
+            "counters": counters(state_dir, {"tree_totals": totals}),
         },
     }
     return cli.envelope("tri.workspace.mount", command, actor=args.actor, start=start, events=[evt], data=data)
@@ -554,7 +543,12 @@ def remote_mount(client: Any, argv: list[str], workspace: str, dest: Path, *, fo
     root = dest.resolve()
     if any(root.iterdir()):
         return error_envelope(argv, "mount_path_in_use", "A virtual checkout needs an empty or new directory.", object=str(root))
-    listing = client.command(["files", "ls", workspace])
+    listing = client.command(["files", "ls", workspace, "--tree-totals"])
+    if not listing.get("ok") and any(
+        issue.get("code") == "invalid_command" and "unrecognized arguments" in issue.get("message", "")
+        and "--tree-totals" in issue["message"] for issue in listing.get("diagnostics", [])
+    ):
+        listing = client.command(["files", "ls", workspace])
     if not listing.get("ok"):
         return listing
     snapshot = listing["data"]["snapshot"]
@@ -603,16 +597,17 @@ def remote_mount(client: Any, argv: list[str], workspace: str, dest: Path, *, fo
         state_file.unlink(missing_ok=True)
         shutil.rmtree(state_dir, ignore_errors=True)
         return error_envelope(argv, "virtual_mount_failed", "The virtual checkout could not be mounted.", object=str(root), error=str(ready.get("error", ""))[-1000:])
+    stats = counters(state_dir, {"entries": entries, "tree_totals": listing["data"].get("tree_totals")})
     data = {
         "workspace": workspace,
         "path": str(root),
         "snapshot": snapshot,
         "remote": client.url,
-        "files": len(entries),
+        "files": stats["view_files"],
         "fetched_bytes": 0,
         "cache_hits": 0,
         "sparse_paths": [],
-        "virtual": {"backend": info.get("backend"), "pid": ready.get("pid"), "foreground": foreground, "auto_unmount": ready.get("auto_unmount"), "counters": counters(state_dir, {"entries": entries})},
+        "virtual": {"backend": info.get("backend"), "pid": ready.get("pid"), "foreground": foreground, "auto_unmount": ready.get("auto_unmount"), "counters": stats},
     }
     return envelope("tri.remote.mount", ["tri", *argv], start=started, data=data)
 

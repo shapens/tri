@@ -33,7 +33,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from tri.fuse import Attr
 
@@ -465,7 +465,9 @@ class VirtualView:
 
     def getattr(self, path: str) -> Attr:
         self.stats.add("lookups")
-        kind, detail = self.resolve(path)
+        return self._attributes(*self.resolve(path))
+
+    def _attributes(self, kind: str, detail: Any) -> Attr:
         if kind == "lower":
             size = len((detail.get("symlink_target") or "").encode()) if detail.get("mode") == "120000" and detail.get("symlink_target") is not None else int(detail.get("size", 0))
             return Attr(_mode_bits(detail, self.read_only), size, self.mtime_ns)
@@ -475,6 +477,46 @@ class VirtualView:
             mode = stat.S_IFDIR | (stat.S_IMODE(detail.st_mode) & (0o555 if self.read_only else 0o7777))
             return Attr(mode, 4096, detail.st_mtime_ns, 2, upper=True)
         return Attr(stat.S_IFDIR | (0o555 if self.read_only else 0o755), 4096, self.mtime_ns, 2)
+
+    def directory_attr_reader(self, directory: str) -> Callable[[str], Attr]:
+        """Read immediate-child attributes after resolving their parent once."""
+        try:
+            kind, _ = self.resolve(directory)
+            if kind != "dir":
+                return self.getattr
+            self._ensure_dir_loaded(directory)
+        except OSError:
+            return self.getattr
+        try:
+            with os.scandir(self.upper / directory) as rows:
+                upper = {row.name: row for row in rows}
+        except (FileNotFoundError, NotADirectoryError):
+            upper = {}
+        except OSError:
+            return self.getattr
+
+        def read(path: str) -> Attr:
+            parent, _, name = path.rpartition("/")
+            if parent != directory:
+                return self.getattr(path)
+            child = upper.get(name)
+            if child is not None:
+                try:
+                    info = child.stat(follow_symlinks=False)
+                except (FileNotFoundError, NotADirectoryError):
+                    return self.getattr(path)
+                self.stats.add("lookups")
+                return self._attributes("dir" if stat.S_ISDIR(info.st_mode) else "upper", info)
+            self.stats.add("lookups")
+            if path not in self.whiteouts and path not in self.whiteout_dirs:
+                entry = self.lower.get(path)
+                if entry is not None:
+                    return self._attributes("lower", entry)
+                if self._is_lower_dir(path):
+                    return self._attributes("dir", None)
+            raise OSError(errno.ENOENT, path)
+
+        return read
 
     def listdir(self, path: str) -> list[str]:
         kind, _ = self.resolve(path)
@@ -868,11 +910,6 @@ def serve(state_dir: Path) -> int:
         source.close()
         holder.close()
     return 0
-
-
-def serve_inline(state_dir: Path) -> int:
-    """Foreground mode for ``--foreground``: same as the daemon, in this process."""
-    return serve(state_dir)
 
 
 def main(argv: list[str]) -> int:

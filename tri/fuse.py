@@ -325,7 +325,7 @@ class FuseServer:
         self.lookups: dict[int, int] = {}
         self.next_ino = ROOT_ID + 1
         self.handles: dict[int, Any] = {}
-        self.dir_handles: dict[int, list[tuple[str, str | None]]] = {}
+        self.dir_handles: dict[int, tuple[str, list[tuple[str, str | None]]]] = {}
         self.next_fh = 1
         self.readdirplus = False
         self.stop_requested = False
@@ -698,7 +698,7 @@ class FuseServer:
         entries.extend((name, f"{path}/{name}" if path else name) for name in listing)
         fh = self.next_fh
         self.next_fh += 1
-        self.dir_handles[fh] = entries
+        self.dir_handles[fh] = path, entries
         return OPEN_OUT.pack(fh, 0, 0)
 
     def _dirent(self, ino: int, offset: int, name: str, mode: int) -> bytes:
@@ -707,11 +707,17 @@ class FuseServer:
         record = DIRENT_HEAD.pack(ino, offset, len(raw), dtype) + raw
         return record + b"\0" * ((8 - len(record) % 8) % 8)
 
+    def _directory_reader(self, fh: int) -> tuple[list[tuple[str, str | None]], Callable[[str], Attr]]:
+        held = self.dir_handles.get(fh)
+        if held is None:
+            raise OSError(errno.EBADF, "unknown directory handle")
+        directory, entries = held
+        read = self.view.directory_attr_reader(directory) if hasattr(self.view, "directory_attr_reader") else self.view.getattr
+        return entries, read
+
     def op_readdir(self, nodeid: int, body: memoryview) -> bytes:
         fh, offset, size, *_ = READ_IN.unpack_from(body)
-        entries = self.dir_handles.get(fh)
-        if entries is None:
-            raise OSError(errno.EBADF, "unknown directory handle")
+        entries, read = self._directory_reader(fh)
         out = bytearray()
         for index in range(offset, len(entries)):
             name, path = entries[index]
@@ -719,7 +725,7 @@ class FuseServer:
                 record = self._dirent(nodeid if name == "." else 0xFFFFFFFF, index + 1, name, stat.S_IFDIR)
             else:
                 try:
-                    attr = self.view.getattr(path)
+                    attr = read(path)
                 except OSError:
                     continue
                 record = self._dirent(self.ino_of.get(path, 0xFFFFFFFF), index + 1, name, attr.mode)
@@ -730,9 +736,7 @@ class FuseServer:
 
     def op_readdirplus(self, nodeid: int, body: memoryview) -> bytes:
         fh, offset, size, *_ = READ_IN.unpack_from(body)
-        entries = self.dir_handles.get(fh)
-        if entries is None:
-            raise OSError(errno.EBADF, "unknown directory handle")
+        entries, read = self._directory_reader(fh)
         out = bytearray()
         empty_entry = ENTRY_HEAD.pack(0, 0, 0, 0, 0, 0) + ATTR.pack(*([0] * 16))
         for index in range(offset, len(entries)):
@@ -744,7 +748,7 @@ class FuseServer:
                 out += record
                 continue
             try:
-                attr = self.view.getattr(path)
+                attr = read(path)
             except OSError:
                 continue
             ino = self.ino(path)

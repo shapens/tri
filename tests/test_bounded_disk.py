@@ -969,7 +969,7 @@ class HierarchicalTreeTests(unittest.TestCase):
         self.store.conn.commit()
         self.store._tree_cache.clear()
         self.assertEqual(self.store.load_tree(tree["id"]), entries)
-        trees, blobs = self.store.tree_references(tree["id"])
+        trees, blobs = self.store.collect_references([tree["id"]])
         self.assertEqual(blobs, {entry["blob"] for entry in entries.values()})
         self.assertGreaterEqual(len(trees), 6)
 
@@ -992,14 +992,23 @@ class HierarchicalTreeTests(unittest.TestCase):
         self.assertEqual(self.tree_count(), count)
 
     def test_flat_trees_still_load(self) -> None:
-        from tri.cli import encode_tree_json, sha256, utcnow
+        import base64
+        import zlib
+
+        from tri.cli import dumps, sha256, utcnow
 
         entries = self.entries({"a/b.txt": b"b", "c.txt": b"c"})
-        payload, stored = encode_tree_json(entries)
-        digest = sha256(payload)
-        self.store.conn.execute("INSERT INTO trees (id, hash, entries_json, created_at) VALUES (?, ?, ?, ?)", (f"tree_{digest[:16]}", digest, stored, utcnow()))
-        self.assertEqual(self.store.load_tree(f"tree_{digest[:16]}"), entries)
-        self.assertEqual(self.store.tree_references(f"tree_{digest[:16]}")[0], {f"tree_{digest[:16]}"})
+        compact = {path: {key: value for key, value in entry.items() if key != "hash"} for path, entry in entries.items()}
+        raw = dumps(compact)
+        for stored in (raw, "TRIJ1:" + base64.b64encode(zlib.compress(raw.encode())).decode()):
+            with self.subTest(compressed=stored.startswith("TRIJ1:")):
+                digest = sha256(dumps(entries).encode())
+                tree_id = f"tree_{digest[:16]}"
+                self.store.conn.execute("INSERT INTO trees (id, hash, entries_json, created_at) VALUES (?, ?, ?, ?)", (tree_id, digest, stored, utcnow()))
+                self.assertEqual(self.store.load_tree(tree_id), entries)
+                self.assertEqual(self.store.collect_references([tree_id])[0], {tree_id})
+                self.store.conn.execute("DELETE FROM trees WHERE id = ?", (tree_id,))
+                self.store._tree_cache.clear()
 
 
 class ReviewFixTests(TriHarness):

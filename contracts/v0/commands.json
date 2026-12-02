@@ -503,10 +503,10 @@
     },
     {
       "data_schema": "schemas/tri.files.ls.json",
-      "description": "Lazily list one directory in a workspace or snapshot tree without flattening the whole repository.",
+      "description": "Lazily list one directory in a workspace or snapshot tree. --tree-totals also counts visible files and bytes across the tree.",
       "name": "files-ls",
       "schema": "tri.files.ls",
-      "usage": "tri files ls <workspace-or-snapshot> [dir]"
+      "usage": "tri files ls <workspace-or-snapshot> [dir] [--tree-totals]"
     },
     {
       "data_schema": "schemas/tri.files.stat.json",

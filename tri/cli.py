@@ -36,7 +36,7 @@ from tri.auth import TokenAuthority, issue_token, load_token_file, public_record
 from tri.ignore import IgnoreRules
 from tri.textmerge import merge_three_way
 from tri.locking import FileLock
-from tri.trees import build_tree_nodes, decode_node, flatten as flatten_tree, is_hierarchical
+from tri.trees import build_tree_nodes, decode_node, find_entry, flatten as flatten_tree, is_hierarchical, path_collision
 from tri.overlay import OverlayMaterialization, overlay_from_payload, prepare_overlay_run, probe_overlay
 from tri.materialize import (
     Attachment,
@@ -136,7 +136,7 @@ COMMAND_CONTRACTS: list[dict[str, Any]] = [
     {"name": "conflicts-inspect", "usage": "tri conflicts inspect <conflict>", "schema": "tri.conflicts.inspect", "description": "Inspect a persisted workspace conflict."},
     {"name": "conflicts-resolve", "usage": "tri conflicts resolve <conflict> --strategy ours|theirs|base", "schema": "tri.conflicts.resolve", "description": "Resolve a workspace conflict with an explicit strategy."},
     {"name": "files-list", "usage": "tri files list <workspace-or-snapshot>", "schema": "tri.files.list", "description": "List files in a workspace or snapshot."},
-    {"name": "files-ls", "usage": "tri files ls <workspace-or-snapshot> [dir]", "schema": "tri.files.ls", "description": "Lazily list one directory in a workspace or snapshot tree without flattening the whole repository."},
+    {"name": "files-ls", "usage": "tri files ls <workspace-or-snapshot> [dir] [--tree-totals]", "schema": "tri.files.ls", "description": "Lazily list one directory in a workspace or snapshot tree. --tree-totals also counts visible files and bytes across the tree."},
     {"name": "files-stat", "usage": "tri files stat <workspace-or-snapshot> <path>", "schema": "tri.files.stat", "description": "Inspect path metadata without reading file contents."},
     {"name": "files-read", "usage": "tri files read <workspace-or-snapshot> <path> [--offset <n>] [--limit <n>]", "schema": "tri.files.read", "description": "Read a file through the Tri file API."},
     {"name": "files-fetch", "usage": "tri files fetch <workspace-or-snapshot> --path <path> [--path <path>] [--max-bytes <n>] [--hashes-only]", "schema": "tri.files.fetch", "description": "Read several files in one call as base64 (remote mounts); paths beyond the byte budget come back in deferred."},
@@ -531,25 +531,6 @@ def loads(value: str | None, default: Any) -> Any:
     return json.loads(value)
 
 
-def compact_tree_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    compact: dict[str, dict[str, Any]] = {}
-    for path, entry in entries.items():
-        compact_entry = dict(entry)
-        compact_entry.pop("hash", None)
-        compact[path] = compact_entry
-    return compact
-
-
-def encode_tree_json(entries: dict[str, dict[str, Any]]) -> tuple[bytes, str]:
-    raw = dumps(entries).encode()
-    stored_raw = dumps(compact_tree_entries(entries)).encode()
-    compressed = base64.b64encode(zlib.compress(stored_raw)).decode()
-    encoded = f"{COMPRESSED_TREE_JSON_PREFIX}{compressed}"
-    if len(encoded.encode()) < len(stored_raw):
-        return raw, encoded
-    return raw, stored_raw.decode()
-
-
 def decode_tree_json(value: str) -> dict[str, dict[str, Any]]:
     if value.startswith(COMPRESSED_TREE_JSON_PREFIX):
         raw = zlib.decompress(base64.b64decode(value.removeprefix(COMPRESSED_TREE_JSON_PREFIX)))
@@ -568,19 +549,20 @@ def normalize_path(path: str) -> str:
     return "/".join(parts)
 
 
+_SECRET_LIKE_NAMES = re.compile("|".join(map(fnmatch.translate, (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "id_rsa",
+    "id_ed25519",
+    "*credentials*",
+    "*secret*",
+))))
+
+
 def is_secret_like_path(path: str) -> bool:
-    name = PurePosixPath(path).name
-    patterns = [
-        ".env",
-        ".env.*",
-        "*.pem",
-        "*.key",
-        "id_rsa",
-        "id_ed25519",
-        "*credentials*",
-        "*secret*",
-    ]
-    return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
+    return _SECRET_LIKE_NAMES.match(os.path.normcase(PurePosixPath(path).name)) is not None
 
 
 def normalize_hidden_patterns(patterns: list[str] | None) -> list[str]:
@@ -595,8 +577,7 @@ def normalize_hidden_patterns(patterns: list[str] | None) -> list[str]:
     return sorted(set(normalized))
 
 
-def normalize_path_patterns(patterns: list[str] | None) -> list[str]:
-    return normalize_hidden_patterns(patterns)
+normalize_path_patterns = normalize_hidden_patterns
 
 
 def path_matches_hidden(path: str, patterns: list[str]) -> bool:
@@ -604,7 +585,7 @@ def path_matches_hidden(path: str, patterns: list[str]) -> bool:
 
 
 def path_matches_filters(path: str, patterns: list[str]) -> bool:
-    return not patterns or any(fnmatch.fnmatch(path, pattern) or path.startswith(f"{pattern}/") for pattern in patterns)
+    return not patterns or path_matches_hidden(path, patterns)
 
 
 def path_visibility(path: str, hidden_patterns: list[str] | None = None) -> tuple[bool, str | None]:
@@ -612,6 +593,20 @@ def path_visibility(path: str, hidden_patterns: list[str] | None = None) -> tupl
         return False, "secret_like_path"
     if path_matches_hidden(path, hidden_patterns or []):
         return False, "hidden_path"
+    return True, None
+
+
+def directory_visibility(path: str, hidden_patterns: list[str]) -> tuple[bool, str | None]:
+    visible, reason = path_visibility(path, hidden_patterns)
+    if not visible:
+        return visible, reason
+    # A glob ending in a whole-component wildcard hides every descendant
+    # when its prefix matches the directory. Matching one example child is
+    # insufficient because narrower patterns can leave other children visible.
+    for pattern in hidden_patterns:
+        prefix, _, suffix = pattern.rpartition("/")
+        if prefix and suffix and not suffix.strip("*") and fnmatch.fnmatch(path, prefix):
+            return False, "hidden_path"
     return True, None
 
 
@@ -656,7 +651,7 @@ class Store:
         self.lock_path = self.home / "tri.sqlite3.lock"
         self.lock_file: Any | None = None
         self._blob_cache: dict[str, bytes] = {}
-        self._tree_cache: dict[str, tuple[dict[str, dict[str, Any]], set[str]]] = {}
+        self._tree_cache: dict[str, dict[str, dict[str, Any]]] = {}
         self.home.mkdir(parents=True, exist_ok=True)
         self.object_store: ObjectStore | None = object_store_from_env()
         # Identifies this node's directories (run dirs, mounts) in shared metadata.
@@ -1540,6 +1535,7 @@ class Store:
 
     def put_tree(self, entries: dict[str, dict[str, Any]]) -> dict[str, str]:
         """Store ``entries`` as directory-level nodes; unchanged directories are shared."""
+        require_checkout_paths(entries)
         tree_id, digest, nodes = build_tree_nodes(entries)
         self._store_tree_rows(nodes)
         return {"id": tree_id, "hash": digest}
@@ -1592,18 +1588,6 @@ class Store:
             raise TriError("content_purged", "Tree content was removed by garbage collection.", object=tree_id, purged_at=row["purged_at"])
         return row["entries_json"]
 
-    def _resolve_tree(self, tree_id: str) -> tuple[dict[str, dict[str, Any]], set[str]]:
-        cached = self._tree_cache.get(tree_id)
-        if cached is not None:
-            return cached
-        text = self._tree_row_text(tree_id)
-        if is_hierarchical(text):
-            resolved = flatten_tree(tree_id, lambda node_id: decode_node(self._tree_row_text(node_id)))
-        else:
-            resolved = (decode_tree_json(text), {tree_id})
-        self._tree_cache[tree_id] = resolved
-        return resolved
-
     @contextlib.contextmanager
     def write_scope(self, *scopes: str) -> Iterator[None]:
         """Acquire per-resource write locks on PostgreSQL so independent workspaces
@@ -1629,9 +1613,18 @@ class Store:
         return entries
 
     def load_tree(self, tree_id: str) -> dict[str, dict[str, Any]]:
-        resolved, _ = self._resolve_tree(tree_id)
-        entries = {path: dict(entry) for path, entry in resolved.items()}
-        return self.hydrate_entry_hashes(entries)
+        resolved = self._tree_cache.get(tree_id)
+        if resolved is None:
+            text = self._tree_row_text(tree_id)
+            if is_hierarchical(text):
+                resolved, _ = flatten_tree(tree_id, lambda node_id: decode_node(self._tree_row_text(node_id)))
+            else:
+                resolved = decode_tree_json(text)
+            self._tree_cache[tree_id] = resolved
+        # A tree and its referenced blob digests are content-addressed.
+        # Recheck missing rows if a partially restored store has since obtained them.
+        self.hydrate_entry_hashes(resolved)
+        return {path: dict(entry) for path, entry in resolved.items()}
 
     def load_directory_node(self, tree_id: str, directory: str) -> tuple[str | None, dict[str, str | None], dict[str, dict[str, Any]]]:
         """Walk only the path segments of ``directory`` in a hierarchical tree.
@@ -1693,10 +1686,9 @@ class Store:
                     saw_hidden_path = True
             for name, child_id in sorted(node.get("d", {}).items(), reverse=True):
                 child_prefix = f"{current_prefix}/{name}" if current_prefix else name
-                dir_vis, dir_reason = path_visibility(child_prefix, hidden_patterns)
-                probe_vis, probe_reason = path_visibility(f"{child_prefix}/_", hidden_patterns)
-                if not dir_vis or not probe_vis:
-                    if dir_reason == "hidden_path" or probe_reason == "hidden_path":
+                visible, reason = directory_visibility(child_prefix, hidden_patterns)
+                if not visible:
+                    if reason == "hidden_path":
                         saw_hidden_path = True
                     continue
                 stack.append((child_id, child_prefix))
@@ -1730,16 +1722,69 @@ class Store:
                 blobs.update(entry["blob"] for entry in decode_tree_json(text).values() if isinstance(entry.get("blob"), str))
         return visited, blobs
 
-    def tree_references(self, tree_id: str) -> tuple[set[str], set[str]]:
-        """Tree (node) ids and blob ids reachable from ``tree_id``."""
-        entries, nodes = self._resolve_tree(tree_id)
-        return set(nodes), {entry["blob"] for entry in entries.values() if isinstance(entry.get("blob"), str)}
-
-    def load_snapshot_tree(self, snapshot_id: str) -> dict[str, dict[str, Any]]:
+    def snapshot_tree_id(self, snapshot_id: str) -> str:
         snapshot = self.row("SELECT root_tree_id FROM snapshots WHERE id = ?", (snapshot_id,))
         if snapshot is None:
             raise TriError("path_not_found", "Snapshot not found.", object=snapshot_id)
-        return self.load_tree(snapshot["root_tree_id"])
+        return snapshot["root_tree_id"]
+
+    def load_snapshot_tree(self, snapshot_id: str) -> dict[str, dict[str, Any]]:
+        return self.load_tree(self.snapshot_tree_id(snapshot_id))
+
+    def visible_tree_totals(self, snapshot_id: str, hidden_patterns: list[str]) -> dict[str, int]:
+        """Count the files a lazy checkout can expose without hydrating blobs."""
+        tree_id = self.snapshot_tree_id(snapshot_id)
+        root = self._tree_row_text(tree_id)
+        count = size = 0
+        if not is_hierarchical(root):
+            for path, entry in decode_tree_json(root).items():
+                if not path_visibility(path, hidden_patterns)[0]:
+                    continue
+                parents = PurePosixPath(path).parents
+                if any(parent.parts and not directory_visibility(parent.as_posix(), hidden_patterns)[0] for parent in parents):
+                    continue
+                count += 1
+                size += int(entry.get("size") or 0)
+            return {"files": count, "bytes": size}
+
+        pending = [("", tree_id)]
+        while pending:
+            directory, node_id = pending.pop()
+            node = decode_node(root if node_id == tree_id else self._tree_row_text(node_id))
+            prefix = directory + "/" if directory else ""
+            for name, entry in node.get("f", {}).items():
+                if path_visibility(prefix + name, hidden_patterns)[0]:
+                    count += 1
+                    size += int(entry.get("size") or 0)
+            for name, child_id in node.get("d", {}).items():
+                path = prefix + name
+                if directory_visibility(path, hidden_patterns)[0]:
+                    pending.append((path, child_id))
+        return {"files": count, "bytes": size}
+
+    def snapshot_entry_reader(self, snapshot_id: str) -> Callable[[str], dict[str, Any] | None]:
+        """Look up normalized paths without fetching unrelated directory nodes.
+
+        The reader shares decoded nodes across lookups in one command. Entries
+        are compact, so callers that need hashes can hydrate them in bulk.
+        """
+        tree_id = self.snapshot_tree_id(snapshot_id)
+        text = self._tree_row_text(tree_id)
+        if not is_hierarchical(text):
+            return decode_tree_json(text).get
+
+        nodes = {tree_id: decode_node(text)}
+
+        def load_node(node_id: str) -> dict[str, Any]:
+            if node_id not in nodes:
+                nodes[node_id] = decode_node(self._tree_row_text(node_id))
+            return nodes[node_id]
+
+        return lambda path: find_entry(tree_id, path, load_node)
+
+    def load_snapshot_entry(self, snapshot_id: str, path: str) -> dict[str, Any] | None:
+        entry = self.snapshot_entry_reader(snapshot_id)(path)
+        return self.hydrate_entry_hashes({path: dict(entry)})[path] if entry is not None else None
 
     def create_snapshot(
         self,
@@ -3330,6 +3375,12 @@ def snapshot_base(store: Store, snapshot_id: str | None) -> tuple[str, dict[str,
         return None
 
 
+def require_checkout_paths(entries: dict[str, dict[str, Any]]) -> None:
+    collision = path_collision(entries)
+    if collision is not None:
+        raise TriError("invalid_path", "A path cannot be both a file and a directory.")
+
+
 def materialize_entries(
     store: Store,
     entries: dict[str, dict[str, Any]],
@@ -3339,8 +3390,12 @@ def materialize_entries(
     attachments: list[Attachment] | tuple[Attachment, ...] = (),
     backend: str | None = None,
 ) -> Materialization:
+    require_checkout_paths(entries)
+    base = snapshot_base(store, base_snapshot)
+    if base is not None and path_collision(base[1]) is not None:
+        base = None
     try:
-        return store.materializer.materialize(entries, dest, base=snapshot_base(store, base_snapshot), attachments=attachments, backend=backend)
+        return store.materializer.materialize(entries, dest, base=base, attachments=attachments, backend=backend)
     except MaterializeError as exc:
         raise tri_error_from_materialize(exc) from None
 
@@ -3394,6 +3449,7 @@ def materialize_for_run(
 ) -> Materialization:
     """Materialize an ephemeral run directory with the cheapest backend available:
     overlay (Linux namespaces) > clone > copy."""
+    require_checkout_paths(entries)
     preference = (os.environ.get("TRI_MATERIALIZE_BACKEND") or "auto").lower()
     notes: list[dict[str, Any]] = []
     # Linux hosts that allow unprivileged user + mount namespaces get overlay runs
@@ -3403,7 +3459,7 @@ def materialize_for_run(
         if info is not None:
             base_row = store.row("SELECT root_tree_id FROM snapshots WHERE id = ?", (base_snapshot,)) if base_snapshot else None
             base = (base_row["root_tree_id"], store.load_tree(base_row["root_tree_id"])) if base_row else None
-            if base is None:
+            if base is None or path_collision(base[1]) is not None:
                 base = (f"head_{entries_fingerprint(entries)[7:23]}", entries)
             layer_attachments = []
             for attachment in attachments:
@@ -4470,6 +4526,7 @@ def clear_git_export_worktree(root: Path) -> None:
 
 
 def materialize_git_export_tree(store: Store, entries: dict[str, dict[str, Any]], root: Path) -> None:
+    require_checkout_paths(entries)
     root.mkdir(parents=True, exist_ok=True)
     symlink_paths = {path for path, entry in entries.items() if entry.get("mode") == "120000"}
     for path, entry in entries.items():
@@ -9139,14 +9196,11 @@ def list_directory_visible(
 ) -> dict[str, Any]:
     """Lazily list one directory in ``snapshot`` with Tri's visibility rules."""
     if directory:
-        dir_visible, dir_reason = path_visibility(directory, hidden_patterns)
-        probe_visible, probe_reason = path_visibility(f"{directory}/_", hidden_patterns)
-        if not dir_visible or not probe_visible:
-            raise TriError("policy_denied", "Path is hidden by policy.", object=directory, reason=dir_reason or probe_reason)
-    snap_row = store.row("SELECT root_tree_id FROM snapshots WHERE id = ?", (snapshot,))
-    if snap_row is None:
-        raise TriError("path_not_found", "Snapshot not found.", object=snapshot)
-    dir_tree_id, raw_subdirs, raw_files = store.load_directory_node(snap_row["root_tree_id"], directory)
+        visible, reason = directory_visibility(directory, hidden_patterns)
+        if not visible:
+            raise TriError("policy_denied", "Path is hidden by policy.", object=directory, reason=reason)
+    tree_id = store.snapshot_tree_id(snapshot)
+    dir_tree_id, raw_subdirs, raw_files = store.load_directory_node(tree_id, directory)
     visible_file_map: dict[str, dict[str, Any]] = {}
     redacted_skipped = 0
     policy_denied_skipped = 0
@@ -9168,18 +9222,17 @@ def list_directory_visible(
     flat_entries: dict[str, dict[str, Any]] | None = None
     for name, child_tree_id in sorted(raw_subdirs.items()):
         child_path = f"{directory}/{name}" if directory else name
-        dir_vis, dir_reason = path_visibility(child_path, hidden_patterns)
-        probe_vis, probe_reason = path_visibility(f"{child_path}/_", hidden_patterns)
-        if not dir_vis or not probe_vis:
+        visible, reason = directory_visibility(child_path, hidden_patterns)
+        if not visible:
             redacted_skipped += 1
-            if dir_reason == "hidden_path" or probe_reason == "hidden_path":
+            if reason == "hidden_path":
                 policy_denied_skipped += 1
             continue
         if child_tree_id is not None:
             has_visible, saw_hidden = store.subtree_has_visible_file(child_tree_id, child_path, hidden_patterns)
         else:
             if flat_entries is None:
-                flat_entries = store.load_tree(snap_row["root_tree_id"])
+                flat_entries = store.load_tree(tree_id)
             child_prefix = f"{child_path}/"
             has_visible = False
             saw_hidden = False
@@ -9198,6 +9251,8 @@ def list_directory_visible(
                 policy_denied_skipped += 1
             continue
         directories.append({"name": name, "path": child_path, "tree": child_tree_id})
+    if visible_file_map.keys() & {item["name"] for item in directories}:
+        raise TriError("invalid_path", "A path cannot be both a file and a directory.")
     if directory and not files and not directories and redacted_skipped:
         # A directory that exists only because of hidden/secret files is invisible.
         raise TriError("path_not_found", "Directory not found.", object=directory)
@@ -9218,6 +9273,8 @@ def cmd_files_ls(store: Store, args: argparse.Namespace, command: list[str], sta
     stripped = raw_dir.strip("/")
     directory = "" if stripped in ("", ".") else normalize_path(stripped)
     data = list_directory_visible(store, snapshot, directory, hidden_patterns)
+    if getattr(args, "tree_totals", False):
+        data["tree_totals"] = store.visible_tree_totals(snapshot, hidden_patterns)
     return envelope("tri.files.ls", command, actor=args.actor, start=start, data=data)
 
 
@@ -9536,8 +9593,7 @@ def resolve_ref_context(store: Store, ref: str, *, actor: str | None = None, act
 
 
 def file_stat_data(store: Store, snapshot: str, path: str, hidden_patterns: list[str] | None = None) -> dict[str, Any]:
-    entries = store.load_snapshot_tree(snapshot)
-    entry = entries.get(path)
+    entry = store.load_snapshot_entry(snapshot, path)
     if entry is None:
         raise TriError("path_not_found", "Path not found.", object=path)
     visible, reason = path_visibility(path, hidden_patterns)
@@ -9652,21 +9708,18 @@ def cmd_files_log(store: Store, args: argparse.Namespace, command: list[str], st
     limit = max(1, args.limit)
     chain, truncated = first_parent_history(store, snapshot, actor=args.actor)
     entries: list[dict[str, Any]] = []
+    entry = store.load_snapshot_entry(snapshot, path)
     for index, current in enumerate(chain):
-        entry = store.load_snapshot_tree(current).get(path)
         parent_snapshot = chain[index + 1] if index + 1 < len(chain) else None
-        if parent_snapshot is None and truncated is None:
-            parent_entry = None
-        elif parent_snapshot is None:
+        if parent_snapshot is None and truncated is not None:
             break
-        else:
-            parent_entry = store.load_snapshot_tree(parent_snapshot).get(path)
-        if entry == parent_entry:
-            continue
-        change = "added" if parent_entry is None else "deleted" if entry is None else "modified"
-        entries.append({**history_provenance(store, current, actor=args.actor), "change": change, "blob": entry["blob"] if entry else None, "size": entry["size"] if entry else None})
-        if len(entries) >= limit:
-            break
+        parent_entry = store.load_snapshot_entry(parent_snapshot, path) if parent_snapshot is not None else None
+        if entry != parent_entry:
+            change = "added" if parent_entry is None else "deleted" if entry is None else "modified"
+            entries.append({**history_provenance(store, current, actor=args.actor), "change": change, "blob": entry["blob"] if entry else None, "size": entry["size"] if entry else None})
+            if len(entries) >= limit:
+                break
+        entry = parent_entry
     return envelope(
         "tri.files.log",
         command,
@@ -9686,7 +9739,7 @@ def cmd_files_blame(store: Store, args: argparse.Namespace, command: list[str], 
     snapshot, hidden_patterns = resolve_history_ref(store, args.ref, actor=args.actor)
     path = normalize_path(args.path)
     require_visible_history_path(path, hidden_patterns)
-    head_entry = store.load_snapshot_tree(snapshot).get(path)
+    head_entry = store.load_snapshot_entry(snapshot, path)
     if head_entry is None:
         raise TriError("path_not_found", "Path not found.", object=path)
     if blob_is_binary(store, head_entry["blob"]):
@@ -9711,7 +9764,7 @@ def cmd_files_blame(store: Store, args: argparse.Namespace, command: list[str], 
                     owner[line] = current
             pending = {}
             break
-        parent_entry = store.load_snapshot_tree(chain[index + 1]).get(path)
+        parent_entry = store.load_snapshot_entry(chain[index + 1], path)
         if parent_entry == current_entry:
             continue
         parent_lines = blob_lines(store, parent_entry)
@@ -9787,8 +9840,7 @@ def cmd_snapshots_merge_base(store: Store, args: argparse.Namespace, command: li
 def cmd_files_read(store: Store, args: argparse.Namespace, command: list[str], start: float) -> dict[str, Any]:
     snapshot, hidden_patterns = resolve_ref_context(store, args.ref, actor=args.actor, action="workspace.read")
     path = normalize_path(args.path)
-    entries = store.load_snapshot_tree(snapshot)
-    entry = entries.get(path)
+    entry = store.snapshot_entry_reader(snapshot)(path)
     if entry is None:
         raise TriError("path_not_found", "Path not found.", object=path)
     visible, reason = path_visibility(path, hidden_patterns)
@@ -9824,30 +9876,38 @@ FILES_FETCH_MAX_BYTES = 16 * 1024 * 1024
 def cmd_files_fetch(store: Store, args: argparse.Namespace, command: list[str], start: float) -> dict[str, Any]:
     """Read several files in one call (remote mounts and caches); same policy as files read."""
     snapshot, hidden_patterns = resolve_ref_context(store, args.ref, actor=args.actor, action="workspace.read")
-    entries = store.load_snapshot_tree(snapshot)
+    read_entry = store.snapshot_entry_reader(snapshot)
     budget = min(args.max_bytes or FILES_FETCH_MAX_BYTES, FILES_FETCH_MAX_BYTES)
+    hashes_only = getattr(args, "hashes_only", False)
     files: list[dict[str, Any]] = []
+    selected: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
     deferred: list[str] = []
     used = 0
     for raw in args.path or []:
         path = normalize_path(raw)
-        entry = entries.get(path)
+        entry = read_entry(path)
         if entry is None:
             missing.append(path)
             continue
         visible, reason = path_visibility(path, hidden_patterns)
         if not visible:
             raise TriError("policy_denied", "Path is hidden by policy.", object=path, reason=reason)
-        if getattr(args, "hashes_only", False):
-            files.append({"path": path, "hash": entry["hash"], "mode": entry.get("mode", "100644"), "size": entry.get("size"), "encoding": None, "content": None})
-            continue
-        if files and used + int(entry.get("size") or 0) > budget:
-            deferred.append(path)
-            continue
-        data = store.read_blob(entry["blob"])
-        used += len(data)
-        files.append({"path": path, "hash": entry["hash"], "mode": entry.get("mode", "100644"), "size": len(data), "encoding": "base64", "content": base64.b64encode(data).decode()})
+        size = entry.get("size")
+        encoding = content = None
+        if not hashes_only:
+            if files and used + int(size or 0) > budget:
+                deferred.append(path)
+                continue
+            data = store.read_blob(entry["blob"])
+            size = len(data)
+            used += size
+            encoding, content = "base64", base64.b64encode(data).decode()
+        selected[path] = dict(entry)
+        files.append({"path": path, "mode": entry.get("mode", "100644"), "size": size, "encoding": encoding, "content": content})
+    store.hydrate_entry_hashes(selected)
+    for file in files:
+        file["hash"] = selected[file["path"]]["hash"]
     return envelope("tri.files.fetch", command, actor=args.actor, start=start, data={"snapshot": snapshot, "files": files, "missing": missing, "deferred": deferred, "bytes": used})
 
 
@@ -10185,6 +10245,18 @@ def cmd_files_write(store: Store, args: argparse.Namespace, command: list[str], 
     return envelope("tri.files.write", command, actor=args.actor, start=start, events=events, data=result)
 
 
+def batch_write_items(raw_entries: Any) -> Iterator[tuple[str, Any]]:
+    if isinstance(raw_entries, dict):
+        yield from sorted(raw_entries.items())
+    elif isinstance(raw_entries, list):
+        for item in raw_entries:
+            if not isinstance(item, dict) or "path" not in item:
+                raise TriError("invalid_command", "Each entry in --entries-json list must be an object with 'path'.")
+            yield str(item["path"]), item
+    else:
+        raise TriError("invalid_command", "--entries-json must be a JSON object or list.")
+
+
 def cmd_files_write_batch(store: Store, args: argparse.Namespace, command: list[str], start: float) -> dict[str, Any]:
     try:
         raw_entries = json.loads(args.entries_json)
@@ -10192,43 +10264,23 @@ def cmd_files_write_batch(store: Store, args: argparse.Namespace, command: list[
         raise TriError("invalid_command", f"--entries-json is not valid JSON: {exc.msg}") from None
 
     writes: list[tuple[str, bytes, str]] = []
-    if isinstance(raw_entries, dict):
-        for rel_path, spec in sorted(raw_entries.items()):
-            path = normalize_path(str(rel_path))
-            if isinstance(spec, str):
-                writes.append((path, spec.encode("utf-8"), "100644"))
-            elif isinstance(spec, dict):
-                mode = str(spec.get("mode", "100644"))
-                if mode not in ("100644", "100755", "120000"):
-                    raise TriError("invalid_command", f"Unsupported file mode: {mode}", path=path)
-                if "base64" in spec and spec["base64"] is not None:
-                    try:
-                        data = base64.b64decode(str(spec["base64"]), validate=True)
-                    except ValueError:
-                        raise TriError("invalid_command", f"Invalid base64 for {path}.", path=path) from None
-                else:
-                    data = str(spec.get("text", "")).encode("utf-8")
-                writes.append((path, data, mode))
-            else:
-                raise TriError("invalid_command", f"Invalid entry for {path}.", path=path)
-    elif isinstance(raw_entries, list):
-        for item in raw_entries:
-            if not isinstance(item, dict) or "path" not in item:
-                raise TriError("invalid_command", "Each entry in --entries-json list must be an object with 'path'.")
-            path = normalize_path(str(item["path"]))
-            mode = str(item.get("mode", "100644"))
-            if mode not in ("100644", "100755", "120000"):
-                raise TriError("invalid_command", f"Unsupported file mode: {mode}", path=path)
-            if "base64" in item and item["base64"] is not None:
-                try:
-                    data = base64.b64decode(str(item["base64"]), validate=True)
-                except ValueError:
-                    raise TriError("invalid_command", f"Invalid base64 for {path}.", path=path) from None
-            else:
-                data = str(item.get("text", "")).encode("utf-8")
-            writes.append((path, data, mode))
-    else:
-        raise TriError("invalid_command", "--entries-json must be a JSON object or list.")
+    for raw_path, spec in batch_write_items(raw_entries):
+        path = normalize_path(raw_path)
+        if isinstance(spec, str):
+            spec = {"text": spec}
+        if not isinstance(spec, dict):
+            raise TriError("invalid_command", f"Invalid entry for {path}.", path=path)
+        mode = str(spec.get("mode", "100644"))
+        if mode not in ("100644", "100755", "120000"):
+            raise TriError("invalid_command", f"Unsupported file mode: {mode}", path=path)
+        if spec.get("base64") is not None:
+            try:
+                data = base64.b64decode(str(spec["base64"]), validate=True)
+            except ValueError:
+                raise TriError("invalid_command", f"Invalid base64 for {path}.", path=path) from None
+        else:
+            data = str(spec.get("text", "")).encode("utf-8")
+        writes.append((path, data, mode))
 
     if not writes:
         raise TriError("invalid_command", "--entries-json must contain at least one file.")
@@ -18016,6 +18068,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls = files_sub.add_parser("ls")
     p_ls.add_argument("ref")
     p_ls.add_argument("dir", nargs="?")
+    p_ls.add_argument("--tree-totals", action="store_true")
     p_ls.set_defaults(func=cmd_files_ls)
     p_stat = files_sub.add_parser("stat")
     p_stat.add_argument("ref")

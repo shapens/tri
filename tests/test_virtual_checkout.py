@@ -131,6 +131,26 @@ class VirtualViewTests(unittest.TestCase):
         reloaded = vfs.VirtualView(self.state, self.manifest, self.source)
         self.assertNotIn("run.sh", reloaded.listdir(""), "whiteouts persist across restarts")
 
+    def test_directory_attributes_respect_upper_replacements_and_whiteouts(self) -> None:
+        read = self.view.directory_attr_reader("src")
+        self.assertTrue(stat.S_ISREG(read("src/app.py").mode))
+        self.assertTrue(stat.S_ISDIR(read("src/lib").mode))
+        self.view.unlink("src/app.py")
+        read = self.view.directory_attr_reader("src")
+        with self.assertRaises(OSError) as caught:
+            read("src/app.py")
+        self.assertEqual(caught.exception.errno, errno.ENOENT)
+        self.view.symlink("src/app.py", "lib/util.py")
+        read = self.view.directory_attr_reader("src")
+        linked = read("src/app.py")
+        self.assertTrue(stat.S_ISLNK(linked.mode))
+        expected = self.view.getattr("src/app.py")
+        self.assertEqual(
+            (linked.mode, linked.size, linked.mtime_ns, linked.nlink, linked.upper),
+            (expected.mode, expected.size, expected.mtime_ns, expected.nlink, expected.upper),
+        )
+        self.assertEqual(self.source.reads, [])
+
     def test_rename_of_a_lower_directory_moves_its_subtree(self) -> None:
         self.view.rename("src", "lib")
         self.assertEqual(self.view.listdir("lib"), ["app.py", "lib"])

@@ -42,20 +42,24 @@ def decode_node(stored: str) -> dict[str, Any]:
     return json.loads(stored[len(HIER_PREFIX) :])
 
 
+def path_collision(entries: dict[str, dict[str, Any]]) -> str | None:
+    """Return a file path that is also an ancestor of another entry."""
+    for path in entries:
+        parent, _, _ = path.rpartition("/")
+        while parent:
+            if parent in entries:
+                return parent
+            parent, _, _ = parent.rpartition("/")
+    return None
+
+
 def build_tree_nodes(entries: dict[str, dict[str, Any]]) -> tuple[str, str, list[tuple[str, str, str]]]:
     """Return ``(root_id, root_digest, nodes)`` with nodes as ``(tree_id, digest, stored)``
-    in bottom-up order, for callers that write them in bulk."""
-    nodes: list[tuple[str, str, str]] = []
-    root_id, digest = write_tree(entries, lambda tree_id, node_digest, stored: nodes.append((tree_id, node_digest, stored)))
-    return root_id, digest, nodes
+    in bottom-up order, for callers that write them in bulk.
 
-
-def write_tree(entries: dict[str, dict[str, Any]], store_node: Callable[[str, str, str], None]) -> tuple[str, str]:
-    """Write ``entries`` as nested nodes bottom-up via ``store_node(tree_id, digest, stored)``.
-
-    Returns the root ``(tree_id, digest)``. Entry ``hash`` fields are dropped
-    (they are derivable from the blob row), matching flat-tree compaction.
+    Entry ``hash`` fields are dropped because the blob row supplies them.
     """
+    nodes: list[tuple[str, str, str]] = []
     root: dict[str, Any] = {"d": {}, "f": {}}
     for path, entry in entries.items():
         parts = path.split("/")
@@ -70,10 +74,23 @@ def write_tree(entries: dict[str, dict[str, Any]], store_node: Callable[[str, st
         payload = {"d": {name: emit(child)[0] for name, child in node["d"].items()}, "f": node["f"]}
         digest, stored = encode_node(payload)
         tree_id = f"tree_{digest[:16]}"
-        store_node(tree_id, digest, stored)
+        nodes.append((tree_id, digest, stored))
         return tree_id, digest
 
-    return emit(root)
+    root_id, digest = emit(root)
+    return root_id, digest, nodes
+
+
+def find_entry(tree_id: str, path: str, load_node: Callable[[str], dict[str, Any]]) -> dict[str, Any] | None:
+    """Find a file by its exact path, visiting only its ancestor directories."""
+    parts = path.split("/")
+    node = load_node(tree_id)
+    for part in parts[:-1]:
+        child_id = node.get("d", {}).get(part)
+        if child_id is None:
+            return None
+        node = load_node(child_id)
+    return node.get("f", {}).get(parts[-1])
 
 
 def flatten(tree_id: str, load_node: Callable[[str], dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], set[str]]:
