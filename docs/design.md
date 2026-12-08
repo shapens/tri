@@ -74,7 +74,7 @@ Also not acceptable:
 
 Tri should learn from the field instead of pretending it does not exist.
 
-Research refreshed: 2026-11-20. The field split in two during 2026.
+Research refreshed: 2026-11-20 (Delta added 2026-12-08). The field split in two during 2026.
 
 1. **Faster Git forges with agent review.** Entire, Cursor Origin, GitHub, and GitLab all host Git repositories and attach agent context or agent scores to commits and pull requests. GitButler is a Git client. Devin, Codex, Copilot, and Claude Code on the web finish by pushing a branch and opening a pull request on one of them. None of them changes the live record: a clone can still read every blob, and the pull request is still the decision surface.
 2. **Server-side source control for one giant repository.** Anthropic's Scion replaced Git for Anthropic's monorepo. It is internal, and its prior art is Google's Piper and Meta's Sapling/Mononoke. It proves the live model can leave Git, but it optimizes for scale, not for policy.
@@ -88,7 +88,7 @@ Nobody makes the workspace, the changeset, and the policy decision the source of
 | [Cursor Origin](https://cursor.com/docs/origin) | Cursor's forge, early beta since 17 August 2026, with GitHub sync | Yes | Two-way GitHub sync is the adoption path |
 | GitHub, GitLab | The default destination; Copilot cloud agent, Agent HQ, Duo agents | Yes | Everyone already lives here; export must stay boring |
 | GitButler | Local client for parallel and stacked branches, with `but mcp` | Yes | MCP is how agents reach source control |
-| Zed DeltaDB | Stores every edit and agent message between commits; teammates without Delta see plain Git | Partly | Keep a normal Git view for people who never install Tri |
+| [Zed Delta](https://delta.dev/blog/pull-requests-the-good-parts) | DeltaDB stores every edit and agent message between commits; as of 8 December 2026 Zed has dropped pull requests for conversation threads that merge to `main` once CI passes; teammates without Delta see plain Git | Partly | Keep a normal Git view for people who never install Tri; the discussion behind a change is provenance |
 
 The honest claim is still narrow: Tri wins for agents only when the live source-control primitive is the workspace, the changeset, and the policy decision, not a Git commit, branch, or pull request.
 
@@ -193,6 +193,31 @@ Evidence checked: GitButler's docs describe parallel branches as simultaneous br
 
 Tri's marginal edge over GitButler is not a better branch UI. GitButler is already good at branch UI. Tri is only better for agents if it avoids turning "branch management for humans" into "branch management for agents." Agents need isolation, APIs, stale-write protection, review evidence, and policy more than they need a better branch lane.
 
+### Delta
+
+Source: <https://delta.dev/blog/pull-requests-the-good-parts> (Richard Feldman, Zed Industries, 8 December 2026). It is a vendor post built on one feature's development story, not data. It links to a separate Agent Blame post that this summary has not checked.
+
+Delta's claim is that a pull request bundles two useful things, discussing a change with teammates and merging once automated checks pass, with ceremony nobody needs: switching between browser and editor, notification ping-pong, writing descriptions so a reviewer can catch up, babysitting CI, resolving conflicts by hand, and managing branches and commits at all. Zed says it has stopped using pull requests for its own work and kept the two useful parts.
+
+How Delta works, as described:
+
+- a feature is developed and discussed in one conversation thread; the author @-mentions a teammate when it is ready to look at
+- a teammate forks a subthread to ask questions or explore an alternative design without disturbing the main thread
+- later work starts a new thread that points back to earlier threads, and an agent summarizes where things stand
+- the agent merges to `main` from the thread once CI passes and posts the run links back into it
+- the agent resolves merge conflicts using the conversations behind both sides
+- Agent Blame finds the conversation behind a line, which the post calls more granular than commits; commits are "implementation details"
+
+What the post does not describe: approval rules, access control, visibility, how review quality is enforced beyond automated checks, merge queues, stacked changes, or how the approach scales. Zed's open-source work still uses pull requests on GitHub.
+
+Tri's position against Delta:
+
+- Delta and Tri agree on what to drop: the pull request is not where live work happens, branches and commits are not something an agent manages, and merging waits for checks. Delta's shape is close to Tri's thesis.
+- They disagree on what replaces the pull request. Delta keeps a conversation. Tri keeps a changeset and a review object: typed operations, check runs, policy decisions, approvals, requested changes, and merge rules that decide when a human review is not needed.
+- Delta's strength is the same lane conceded to Entire: why a change happened. Tri's blame (`tri files blame`) attributes a line to the snapshot, actor, and changeset that introduced it, not to the discussion that motivated it. Tri records operations, runs, and checks, but not the reasoning.
+- Delta's agents resolve conflicts with the intent of both sides in hand. Tri merges disjoint hunks line by line and returns overlapping hunks as conflicts without either side's context.
+- Tri's lead is everything the post leaves out: object-level visibility, embargoes, secret leases, declared merge rules, verify-after-merge at high volume, and exports gated on an approved review.
+
 ### What Tri Must Do Differently
 
 Tri should not compete by being a nicer Git client or a better session recorder. Those are already good products. If Tri only exposes Git through MCP, GitButler is closer. If Tri only records prompts and diffs, Entire is closer. Tri wins only if agents can use it as source control before Git exists in the workflow.
@@ -212,6 +237,7 @@ Tri's agent-specific wedge:
 Tri should concede the places where it is not better:
 
 - If the question is "why did this commit happen?", Entire is closer to the current need.
+- If the question is "what discussion led to this line?", Delta's conversation threads and Agent Blame are closer.
 - If the question is "how do I split local work into Git branch lanes or stacked PRs?", GitButler is closer to the current need.
 - If a team wants GitHub pull requests to remain the source of truth, Tri should integrate with that workflow as an adapter, not imitate every GitHub screen.
 
