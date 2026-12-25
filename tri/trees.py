@@ -81,6 +81,53 @@ def build_tree_nodes(entries: dict[str, dict[str, Any]]) -> tuple[str, str, list
     return root_id, digest, nodes
 
 
+class PathCollision(ValueError):
+    """A path would be both a file and a directory."""
+
+
+def update_tree(
+    root_id: str, changes: dict[str, dict[str, Any] | None], load_node: Callable[[str], dict[str, Any]],
+) -> tuple[str, str, list[tuple[str, str, str]]]:
+    """Apply ``changes`` (``None`` deletes a path) to a stored tree.
+
+    Returns what ``build_tree_nodes`` returns for the resulting files, but loads
+    and emits only the directories on the changed paths. Collisions are checked
+    in those directories; the rest of the tree is taken as stored.
+    """
+    nodes: list[tuple[str, str, str]] = []
+
+    def apply(node_id: str | None, changes: dict[str, dict[str, Any] | None], *, is_root: bool = False) -> tuple[str, str] | None:
+        node = load_node(node_id) if node_id is not None else {}
+        dirs, files = dict(node.get("d", {})), dict(node.get("f", {}))
+        nested: dict[str, dict[str, dict[str, Any] | None]] = {}
+        for path, entry in changes.items():
+            name, separator, rest = path.partition("/")
+            if separator:
+                nested.setdefault(name, {})[rest] = entry
+            elif entry is None:
+                files.pop(name, None)
+            else:
+                files[name] = {key: value for key, value in entry.items() if key != "hash"}
+        for name, below in nested.items():
+            child = apply(dirs.get(name), below)
+            if child is None:
+                dirs.pop(name, None)
+            else:
+                dirs[name] = child[0]
+        if dirs.keys() & files.keys():
+            raise PathCollision
+        if not dirs and not files and not is_root:
+            return None
+        digest, stored = encode_node({"d": dirs, "f": files})
+        tree_id = f"tree_{digest[:16]}"
+        nodes.append((tree_id, digest, stored))
+        return tree_id, digest
+
+    root = apply(root_id, changes, is_root=True)
+    assert root is not None
+    return *root, nodes
+
+
 def find_entry(tree_id: str, path: str, load_node: Callable[[str], dict[str, Any]]) -> dict[str, Any] | None:
     """Find a file by its exact path, visiting only its ancestor directories."""
     parts = path.split("/")

@@ -22,7 +22,7 @@ from unittest import mock
 from urllib.parse import quote
 
 try:
-    from hypothesis import example, given, settings, strategies as st
+    from hypothesis import assume, example, given, settings, strategies as st
 except ModuleNotFoundError as exc:
     if exc.name != "hypothesis":
         raise
@@ -36,6 +36,8 @@ from tri.textmerge import merge_three_way
 
 segment = st.text(alphabet="abcdef0123456789", min_size=1, max_size=8)
 paths = st.lists(segment, min_size=1, max_size=6).map("/".join)
+# Few names, so that generated trees and changes often overlap.
+crowded_paths = st.lists(st.sampled_from("abc"), min_size=1, max_size=4).map("/".join)
 contents = st.binary(max_size=48)
 file_map = st.dictionaries(paths, contents, max_size=20)
 
@@ -101,6 +103,40 @@ class TreeProperties(unittest.TestCase):
             load = mock.Mock(wraps=nodes.__getitem__)
             self.assertEqual(trees.find_entry(root_id, path, load), expected.get(path))
             self.assertLessEqual(load.call_count, path.count("/") + 1)
+
+    @settings(max_examples=300, deadline=None)
+    @given(
+        entries=st.dictionaries(crowded_paths, contents, max_size=12),
+        changes=st.dictionaries(crowded_paths, st.none() | contents, max_size=6),
+    )
+    @example(entries={"a/b": b"1"}, changes={"a/b": None, "a": b"1"})
+    @example(entries={"a": b"1"}, changes={"a": None, "a/b": b"1"})
+    @example(entries={"a/b/c": b"1"}, changes={"a/b/c": None})
+    @example(entries={"a/b": b"1"}, changes={"a": b"2"})
+    def test_incremental_update_matches_a_full_rebuild(self, entries, changes):
+        flat = {path: tree_entry(data) for path, data in entries.items()}
+        assume(trees.path_collision(flat) is None)
+        root_id, _, emitted = trees.build_tree_nodes(flat)
+        stored = {node_id: payload for node_id, _, payload in emitted}
+        expected = dict(flat)
+        for path, data in changes.items():
+            if data is None:
+                expected.pop(path, None)
+            else:
+                expected[path] = tree_entry(data)
+        load = mock.Mock(side_effect=lambda node_id: trees.decode_node(stored[node_id]))
+        update = {path: None if data is None else tree_entry(data) for path, data in changes.items()}
+        if trees.path_collision(expected) is not None:
+            with self.assertRaises(trees.PathCollision):
+                trees.update_tree(root_id, update, load)
+            return
+        new_id, digest, nodes = trees.update_tree(root_id, update, load)
+        self.assertEqual((new_id, digest), trees.build_tree_nodes(expected)[:2])
+        parents = {""} | {path[:index] for path in changes for index, char in enumerate(path) if char == "/"}
+        self.assertLessEqual(max(load.call_count, len(nodes)), len(parents))
+        stored.update((node_id, payload) for node_id, _, payload in nodes)
+        flattened, _ = trees.flatten(new_id, lambda node_id: trees.decode_node(stored[node_id]))
+        self.assertEqual(flattened, {path: {key: value for key, value in entry.items() if key != "hash"} for path, entry in sorted(expected.items())})
 
     @quick
     @given(depth=st.integers(min_value=1, max_value=7), siblings=st.integers(min_value=2, max_value=12), raw=contents)
