@@ -364,7 +364,7 @@ class ChangesetDescribeTests(unittest.TestCase):
 
     def test_existing_store_migrates_changesets_description_column(self) -> None:
         _, cs = self.make_checked_changeset("src/app.py", "v2\n", title="Before migration")
-        # Simulate a legacy SQLite database without the `description` column.
+        # Simulate a legacy database without the `description` column.
         store = cli.Store(self.home)
         try:
             cols = [row["name"] for row in store.conn.execute("PRAGMA table_info(changesets)").fetchall()]
@@ -378,7 +378,9 @@ class ChangesetDescribeTests(unittest.TestCase):
                 store.conn.execute("DELETE FROM store_meta WHERE key = 'schema_fingerprint'")
         finally:
             store.close()
+        # A new process has not checked the schema yet on either backend.
         cli._SQLITE_SCHEMA_READY.clear()
+        cli._POSTGRES_READY.clear()
 
         inspected = self.tri("changeset", "inspect", cs)["data"]
         self.assertEqual(inspected["description"], "")

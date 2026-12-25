@@ -409,31 +409,41 @@ class PgConnection:
         return self._run(translated, params, hide_rowid=hide_rowid)
 
     def _run(self, sql: str, params: tuple[Any, ...], *, hide_rowid: bool) -> Cursor:
+        in_transaction = self.in_transaction
         try:
-            if self.in_transaction:
-                # Statement-level atomicity, like SQLite: a failed statement
-                # rolls back only itself and the transaction stays usable.
-                results = self._wire.pipeline([("SAVEPOINT tri_statement", ()), (sql, params), ("RELEASE SAVEPOINT tri_statement", ())])
-                result = results[1]
-            else:
-                try:
-                    result = self._wire.query(sql, params)
-                except PgConnectionError:
-                    # Outside a transaction a statement either ran and committed
-                    # or never reached the server; reads and DDL are safe to retry.
-                    self._reconnect()
-                    result = self._wire.query(sql, params)
-        except PgError as exc:
-            if self.in_transaction:
-                try:
-                    self._wire.simple("ROLLBACK TO SAVEPOINT tri_statement; RELEASE SAVEPOINT tri_statement")
-                except (PgError, PgConnectionError):
-                    self._reset_after_error()
-            raise translate_error(exc) from exc
-        except PgConnectionError as exc:
-            self.in_transaction = False
+            try:
+                result = self._send_statement(sql, params)
+            except PgError as exc:
+                if not exc.stale_plan or self.in_transaction != in_transaction:
+                    raise
+                # Another node migrated the schema under this connection.
+                self._wire.forget_statements()
+                result = self._send_statement(sql, params)
+        except (PgError, PgConnectionError) as exc:
+            if isinstance(exc, PgConnectionError):
+                self.in_transaction = False
             raise translate_error(exc) from exc
         return Cursor(result, hide_rowid=hide_rowid)
+
+    def _send_statement(self, sql: str, params: tuple[Any, ...]) -> Result:
+        if not self.in_transaction:
+            try:
+                return self._wire.query(sql, params)
+            except PgConnectionError:
+                # Outside a transaction a statement either ran and committed
+                # or never reached the server; reads and DDL are safe to retry.
+                self._reconnect()
+                return self._wire.query(sql, params)
+        # Statement-level atomicity, like SQLite: a failed statement
+        # rolls back only itself and the transaction stays usable.
+        try:
+            return self._wire.pipeline([("SAVEPOINT tri_statement", ()), (sql, params), ("RELEASE SAVEPOINT tri_statement", ())])[1]
+        except PgError:
+            try:
+                self._wire.simple("ROLLBACK TO SAVEPOINT tri_statement; RELEASE SAVEPOINT tri_statement")
+            except (PgError, PgConnectionError):
+                self._reset_after_error()
+            raise
 
     def executemany(self, sql: str, seq_of_params: Iterable[Iterable[Any]]) -> Cursor:
         total = 0

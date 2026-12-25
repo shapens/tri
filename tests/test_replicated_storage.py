@@ -397,6 +397,40 @@ class MultiNodeTests(unittest.TestCase):
         self.assertTrue(output["diagnostics"][0]["retryable"])
 
 
+@unittest.skipUnless(DATABASE_URL, "set TRI_TEST_DATABASE_URL to a PostgreSQL server to run schema-change tests")
+class SchemaChangeTests(unittest.TestCase):
+    """A node keeps serving on open connections while another node migrates."""
+
+    def setUp(self) -> None:
+        self.schema = f"tri_plan_{uuid.uuid4().hex[:12]}"
+        self.admin = pgstore.PgConnection(DATABASE_URL, "public")
+        self.addCleanup(self.admin.close)
+        self.admin.executescript(f"CREATE SCHEMA {self.schema}")
+        self.addCleanup(self.admin.executescript, f"DROP SCHEMA {self.schema} CASCADE")
+        self.conn = pgstore.PgConnection(DATABASE_URL, self.schema)
+        self.addCleanup(self.conn.close)
+        self.admin.executescript(f"CREATE TABLE {self.schema}.items (id TEXT); INSERT INTO {self.schema}.items VALUES ('a')")
+
+    def read(self) -> dict:
+        return dict(self.conn.execute("SELECT * FROM items WHERE id = ?", ("a",)).fetchone())
+
+    def add_column(self, name: str) -> None:
+        self.admin.executescript(f"ALTER TABLE {self.schema}.items ADD COLUMN {name} TEXT DEFAULT ''")
+
+    def test_cached_statement_survives_a_column_added_by_another_node(self) -> None:
+        self.assertEqual(self.read(), {"id": "a"})
+        self.add_column("description")
+        self.assertEqual(self.read(), {"id": "a", "description": ""})
+
+    def test_retry_inside_a_transaction_keeps_earlier_writes(self) -> None:
+        self.read()
+        self.add_column("description")
+        with self.conn:
+            self.conn.execute("INSERT INTO items (id) VALUES (?)", ("b",))
+            self.assertEqual(self.read(), {"id": "a", "description": ""})
+        self.assertEqual(self.conn.execute("SELECT count(*) AS n FROM items").fetchone()["n"], 2)
+
+
 @unittest.skipUnless(S3_URL, "set TRI_TEST_S3_URL, TRI_OBJECT_STORE_ENDPOINT and AWS credentials to run S3 tests")
 class S3ObjectStoreTests(unittest.TestCase):
     def test_put_get_delete_round_trip(self) -> None:

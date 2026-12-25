@@ -38,6 +38,12 @@ class PgError(Exception):
         self.sqlstate = fields.get("C", "")
         super().__init__(f"{fields.get('S', 'ERROR')}: {fields.get('M', 'unknown error')} (SQLSTATE {self.sqlstate})")
 
+    @property
+    def stale_plan(self) -> bool:
+        """A schema change altered the columns a prepared statement returns.
+        The server refuses while binding, before running the statement."""
+        return self.sqlstate == "0A000" and self.fields.get("R") == "RevalidateCachedQuery"
+
 
 class PgConnectionError(Exception):
     """The connection could not be made or was lost."""
@@ -365,6 +371,11 @@ class PgConnection:
         for key, name in new_names:
             self._statements[key] = name
         return results
+
+    def forget_statements(self) -> None:
+        """Drop every prepared statement so the next use parses it again."""
+        self.simple("DEALLOCATE ALL")
+        self._statements.clear()
 
     def close(self) -> None:
         try:
