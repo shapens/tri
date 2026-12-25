@@ -1,4 +1,4 @@
-"""Measure single-file reads, stat, and sparse fetch through the embedded CLI."""
+"""Measure single-file reads, stat, sparse fetch, and writes through the embedded CLI."""
 
 from __future__ import annotations
 
@@ -44,13 +44,16 @@ def measure(files: int, samples: int) -> dict:
                 "read": (["files", "read", workspace, paths[0]], "text", "entry 0\n"),
                 "stat": (["files", "stat", workspace, paths[0]], "size", len(b"entry 0\n")),
                 "fetch": (["files", "fetch", workspace, *fetch_args], "bytes", sum(len(f"entry {i}\n".encode()) for i in range(len(fetch_paths)))),
+                # Each sample writes different content, so every one stores a new tree.
+                "write": (["files", "write", workspace, paths[0], "--text"], "paths", [paths[0]]),
             }
             medians = {}
             for name, (args, key, expected) in workloads.items():
                 durations = []
-                for _ in range(samples + 1):
+                for sample in range(samples + 1):
+                    argv = [*args, f"edit {sample}\n"] if name == "write" else args
                     start = time.perf_counter()
-                    result = run_command(*args)
+                    result = run_command(*argv)
                     durations.append(time.perf_counter() - start)
                     if result[key] != expected:
                         raise RuntimeError(f"Unexpected {name} result: {result}")

@@ -27,7 +27,7 @@ from collections import deque
 from concurrent.futures import Executor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NoReturn
 from urllib.parse import quote
 
 from tri import gitmirror
@@ -38,7 +38,7 @@ from tri.auth import TokenAuthority, issue_token, load_token_file, public_record
 from tri.ignore import IgnoreRules
 from tri.textmerge import merge_three_way
 from tri.locking import FileLock
-from tri.trees import build_tree_nodes, decode_node, find_entry, flatten as flatten_tree, is_hierarchical, path_collision
+from tri.trees import PathCollision, build_tree_nodes, decode_node, find_entry, flatten as flatten_tree, is_hierarchical, path_collision, update_tree
 from tri.overlay import OverlayMaterialization, overlay_from_payload, prepare_overlay_run, probe_overlay
 from tri.materialize import (
     Attachment,
@@ -1745,6 +1745,26 @@ class Store:
         self._store_tree_rows(nodes)
         return {"id": tree_id, "hash": digest}
 
+    def update_tree(self, tree_id: str, changes: dict[str, dict[str, Any] | None]) -> dict[str, str]:
+        """Store ``tree_id`` with ``changes`` applied (``None`` deletes a path).
+
+        Work follows the changed paths, not the size of the repository. Directories
+        that did not change are not touched: they stay live through the base tree."""
+        if not is_hierarchical(self._tree_row_text(tree_id)):
+            entries = self.load_tree(tree_id)
+            for path, entry in changes.items():
+                if entry is None:
+                    entries.pop(path, None)
+                else:
+                    entries[path] = entry
+            return self.put_tree(entries)
+        try:
+            new_id, digest, nodes = update_tree(tree_id, changes, lambda node_id: decode_node(self._tree_row_text(node_id)))
+        except PathCollision:
+            raise_path_collision()
+        self._store_tree_rows(nodes)
+        return {"id": new_id, "hash": digest}
+
     def _store_tree_rows(self, nodes: list[tuple[str, str, str]]) -> None:
         """Write tree nodes in bulk: one lookup, inserts for new nodes, one touch
         (which also protects them from a concurrent GC) for existing ones."""
@@ -2001,7 +2021,18 @@ class Store:
         actor: str,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, str]:
-        tree = self.put_tree(entries)
+        return self.create_tree_snapshot(project_id, self.put_tree(entries), parents=parents, source=source, actor=actor, metadata=metadata)
+
+    def create_tree_snapshot(
+        self,
+        project_id: str,
+        tree: dict[str, str],
+        *,
+        parents: list[str],
+        source: str,
+        actor: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
         fingerprint = sha256(dumps({"tree": tree["hash"], "parents": parents, "source": source}).encode())
         snapshot_id = new_id("snap")
         self.conn.execute(
@@ -3652,9 +3683,12 @@ def snapshot_base(store: Store, snapshot_id: str | None) -> tuple[str, dict[str,
 
 
 def require_checkout_paths(entries: dict[str, dict[str, Any]]) -> None:
-    collision = path_collision(entries)
-    if collision is not None:
-        raise TriError("invalid_path", "A path cannot be both a file and a directory.")
+    if path_collision(entries) is not None:
+        raise_path_collision()
+
+
+def raise_path_collision() -> NoReturn:
+    raise TriError("invalid_path", "A path cannot be both a file and a directory.")
 
 
 def materialize_entries(
@@ -4920,10 +4954,15 @@ def mutate_workspace(
     *,
     actor: str,
     kind: str,
-    apply_change: Any,
+    paths: list[str],
+    change: Callable[[Callable[[str], dict[str, Any]]], dict[str, dict[str, Any] | None]],
     metadata: dict[str, Any] | None = None,
     expect_head: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
+    """Commit ``change`` as the workspace's new head.
+
+    ``change`` runs inside the transaction with a reader for existing entries,
+    and returns the entries to set, or ``None`` for paths to delete."""
     workspace = store.get_workspace(workspace_id)
     if workspace["status"] != "active":
         raise TriError("policy_denied", "Only active workspaces can mutate.", object=workspace_id)
@@ -4938,12 +4977,17 @@ def mutate_workspace(
             actual=input_snapshot,
             retryable=True,
         )
-    entries = store.load_snapshot_tree(input_snapshot)
+
+    def existing(path: str) -> dict[str, Any]:
+        entry = store.load_snapshot_entry(input_snapshot, path)
+        if entry is None:
+            raise TriError("path_not_found", "Path not found.", object=path)
+        return entry
+
     with store.write_scope(f"workspace:{workspace_id}"), store.conn:
-        new_entries, paths = apply_change(dict(entries))
-        snapshot = store.create_snapshot(
+        snapshot = store.create_tree_snapshot(
             workspace["project_id"],
-            new_entries,
+            store.update_tree(store.snapshot_tree_id(input_snapshot), change(existing)),
             parents=[input_snapshot],
             source="workspace",
             actor=actor,
@@ -10841,17 +10885,17 @@ def cmd_files_write(store: Store, args: argparse.Namespace, command: list[str], 
     else:
         data = (args.text or "").encode()
 
-    def apply(entries: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    def change(existing: Callable[[str], dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
         blob = store.put_blob(data)
-        entries[path] = {"blob": blob["id"], "hash": blob["hash"], "size": blob["size"], "mode": "100644"}
-        return dict(sorted(entries.items())), [path]
+        return {path: {"blob": blob["id"], "size": blob["size"], "mode": "100644"}}
 
     result, events = mutate_workspace(
         store,
         args.workspace,
         actor=args.actor,
         kind="write_file",
-        apply_change=apply,
+        paths=[path],
+        change=change,
         metadata={"path": path},
         expect_head=args.expect_head,
     )
@@ -10898,21 +10942,23 @@ def cmd_files_write_batch(store: Store, args: argparse.Namespace, command: list[
     if not writes:
         raise TriError("invalid_command", "--entries-json must contain at least one file.")
 
-    def apply(entries: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:
-        touched: list[str] = []
+    paths = sorted({path for path, _, _ in writes})
+
+    def change(existing: Callable[[str], dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
+        changes: dict[str, dict[str, Any] | None] = {}
         for path, data, mode in writes:
             blob = store.put_blob(data)
-            entries[path] = {"blob": blob["id"], "hash": blob["hash"], "size": blob["size"], "mode": mode}
-            touched.append(path)
-        return dict(sorted(entries.items())), sorted(set(touched))
+            changes[path] = {"blob": blob["id"], "size": blob["size"], "mode": mode}
+        return changes
 
     result, events = mutate_workspace(
         store,
         args.workspace,
         actor=args.actor,
         kind="write_file_batch",
-        apply_change=apply,
-        metadata={"count": len(writes), "paths": sorted({p for p, _, _ in writes})},
+        paths=paths,
+        change=change,
+        metadata={"count": len(writes), "paths": paths},
         expect_head=args.expect_head,
     )
     return envelope("tri.files.write_batch", command, actor=args.actor, start=start, events=events, data=result)
@@ -12170,18 +12216,17 @@ def cmd_search(store: Store, args: argparse.Namespace, command: list[str], start
 def cmd_files_delete(store: Store, args: argparse.Namespace, command: list[str], start: float) -> dict[str, Any]:
     path = normalize_path(args.path)
 
-    def apply(entries: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:
-        if path not in entries:
-            raise TriError("path_not_found", "Path not found.", object=path)
-        entries.pop(path)
-        return dict(sorted(entries.items())), [path]
+    def change(existing: Callable[[str], dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
+        existing(path)
+        return {path: None}
 
     result, events = mutate_workspace(
         store,
         args.workspace,
         actor=args.actor,
         kind="delete_file",
-        apply_change=apply,
+        paths=[path],
+        change=change,
         metadata={"path": path},
         expect_head=args.expect_head,
     )
@@ -12192,18 +12237,17 @@ def cmd_files_move(store: Store, args: argparse.Namespace, command: list[str], s
     src = normalize_path(args.src)
     dest = normalize_path(args.dest)
 
-    def apply(entries: dict[str, dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:
-        if src not in entries:
-            raise TriError("path_not_found", "Path not found.", object=src)
-        entries[dest] = entries.pop(src)
-        return dict(sorted(entries.items())), [src, dest]
+    def change(existing: Callable[[str], dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
+        entry = existing(src)
+        return {src: None, dest: entry}  # moving a path onto itself keeps it
 
     result, events = mutate_workspace(
         store,
         args.workspace,
         actor=args.actor,
         kind="move_file",
-        apply_change=apply,
+        paths=[src, dest],
+        change=change,
         metadata={"src": src, "dest": dest},
         expect_head=args.expect_head,
     )
