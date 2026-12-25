@@ -1,4 +1,4 @@
-//! A read-only view of a SQLite store written by `tri/cli.py`.
+//! Reads a SQLite store written by `tri/cli.py` or [`crate::Writer`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -11,10 +11,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use crate::codec::{self, Entry, Node, Tree};
 use crate::error::{Error, Result};
 
+pub(crate) const PACKED_DB: &str = "tri.sqlite3.tri";
 const PACKED_MAGIC: &[u8] = b"TRIDB1\0";
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     blobs: PathBuf,
     /// Python packs and unlinks the database only while holding this lock
     /// exclusively, so holding it shared keeps the open file in place.
@@ -29,13 +30,24 @@ pub struct Verified {
     pub purged: usize,
 }
 
+/// Take the lock every open store holds shared.
+pub(crate) fn open_lock(home: &Path) -> Result<File> {
+    let lock = File::open(home.join("tri.sqlite3.lock")).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => Error::NotFound(format!("no Tri store in {}", home.display())),
+        _ => Error::Io(error),
+    })?;
+    lock.lock_shared()?;
+    Ok(lock)
+}
+
+pub(crate) fn unpack_db(home: &Path) -> Result<Vec<u8>> {
+    let packed = fs::read(home.join(PACKED_DB))?;
+    codec::inflate(packed.strip_prefix(PACKED_MAGIC).unwrap_or(&packed))
+}
+
 impl Store {
     pub fn open(home: &Path) -> Result<Store> {
-        let lock = File::open(home.join("tri.sqlite3.lock")).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => Error::NotFound(format!("no Tri store in {}", home.display())),
-            _ => Error::Io(error),
-        })?;
-        lock.lock_shared()?;
+        let lock = open_lock(home)?;
         let path = home.join("tri.sqlite3");
         let conn = if path.exists() {
             Connection::open_with_flags(
@@ -44,12 +56,20 @@ impl Store {
             )?
         } else {
             // A small store is compressed when its last user closes it.
-            let packed = fs::read(home.join("tri.sqlite3.tri"))?;
-            let raw = codec::inflate(packed.strip_prefix(PACKED_MAGIC).unwrap_or(&packed))?;
+            let mut raw = unpack_db(home)?;
+            // An in-memory database cannot use WAL, which these header bytes ask
+            // for. Python moves the WAL into the database before packing it.
+            if let Some(format) = raw.get_mut(18..20) {
+                format.fill(1);
+            }
             let mut conn = Connection::open_in_memory()?;
             conn.deserialize_read_exact("main", raw.as_slice(), raw.len(), true)?;
             conn
         };
+        Store::new(home, conn, lock)
+    }
+
+    pub(crate) fn new(home: &Path, conn: Connection, lock: File) -> Result<Store> {
         conn.busy_timeout(Duration::from_secs(30))?;
         Ok(Store {
             conn,
@@ -61,6 +81,14 @@ impl Store {
     pub fn snapshot_tree(&self, snapshot: &str) -> Result<String> {
         self.conn
             .prepare_cached("SELECT root_tree_id FROM snapshots WHERE id = ?1")?
+            .query_row([snapshot], |row| row.get(0))
+            .optional()?
+            .ok_or_else(|| Error::NotFound(snapshot.into()))
+    }
+
+    pub fn snapshot_project(&self, snapshot: &str) -> Result<String> {
+        self.conn
+            .prepare_cached("SELECT project_id FROM snapshots WHERE id = ?1")?
             .query_row([snapshot], |row| row.get(0))
             .optional()?
             .ok_or_else(|| Error::NotFound(snapshot.into()))
@@ -79,7 +107,7 @@ impl Store {
         codec::decode_tree(&stored)
     }
 
-    fn node(&self, id: &str) -> Result<Node> {
+    pub(crate) fn node(&self, id: &str) -> Result<Node> {
         match self.tree(id)? {
             Tree::Node(node) => Ok(node),
             Tree::Flat(_) => Err(Error::Corrupt(format!("{id} is a flat tree inside a directory tree"))),
@@ -121,6 +149,16 @@ impl Store {
         Ok(files)
     }
 
+    /// Where a blob row's content is. An empty `path` means the default place.
+    pub(crate) fn blob_file(&self, path: &str, digest: &str) -> PathBuf {
+        if path.is_empty() {
+            self.blobs.join(digest.get(..2).unwrap_or_default()).join(digest)
+        } else {
+            // `join` keeps an absolute path, which older stores recorded.
+            self.blobs.join(path)
+        }
+    }
+
     /// Content of a blob, checked against its digest.
     pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
         let (digest, path, purged, inline): (String, String, bool, Option<String>) = self
@@ -134,18 +172,10 @@ impl Store {
         }
         let stored = match inline {
             Some(text) => codec::decode_base64(&text)?,
-            None => {
-                // `join` keeps an absolute path, which older stores recorded.
-                let file = if path.is_empty() {
-                    self.blobs.join(digest.get(..2).unwrap_or_default()).join(&digest)
-                } else {
-                    self.blobs.join(path)
-                };
-                fs::read(file).map_err(|error| match error.kind() {
-                    ErrorKind::NotFound => Error::NotFound(format!("content of {id}")),
-                    _ => Error::Io(error),
-                })?
-            }
+            None => fs::read(self.blob_file(&path, &digest)).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => Error::NotFound(format!("content of {id}")),
+                _ => Error::Io(error),
+            })?,
         };
         codec::unpack_blob(stored, &digest)
     }

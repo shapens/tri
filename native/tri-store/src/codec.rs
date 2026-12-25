@@ -1,10 +1,12 @@
 //! Stored forms of blobs and tree nodes, matching `tri/cli.py` and `tri/trees.py`.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -18,7 +20,7 @@ const FLAT_ZLIB_PREFIX: &str = "TRIJ1:";
 /// A file entry as stored in a tree: `blob`, `size`, `mode`, `symlink_target`.
 pub type Entry = Map<String, Value>;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Node {
     pub dirs: BTreeMap<String, String>,
     pub files: BTreeMap<String, Entry>,
@@ -41,6 +43,23 @@ pub(crate) fn inflate(data: &[u8]) -> Result<Vec<u8>> {
         .read_to_end(&mut out)
         .map_err(|error| Error::Corrupt(format!("zlib: {error}")))?;
     Ok(out)
+}
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut out = ZlibEncoder::new(Vec::new(), Compression::default());
+    out.write_all(data)
+        .and_then(|()| out.finish())
+        .expect("compressing to memory")
+}
+
+/// The form a blob file is stored in: compressed when that is smaller.
+pub fn pack_blob(data: &[u8]) -> Vec<u8> {
+    let packed = [BLOB_MAGIC, &deflate(data)].concat();
+    if packed.len() < data.len() {
+        packed
+    } else {
+        data.to_vec()
+    }
 }
 
 /// Return the content of a stored blob, checked against its digest.
@@ -114,8 +133,7 @@ fn entries(value: Value) -> Result<BTreeMap<String, Entry>> {
         .collect()
 }
 
-/// The digest that names a node: SHA-256 of its canonical JSON.
-pub fn node_digest(node: &Node) -> String {
+fn node_json(node: &Node) -> String {
     let dirs = node.dirs.iter().map(|(name, id)| (name.clone(), id.clone().into()));
     let files = node
         .files
@@ -124,7 +142,24 @@ pub fn node_digest(node: &Node) -> String {
     let mut payload = Map::new();
     payload.insert("d".into(), Value::Object(dirs.collect()));
     payload.insert("f".into(), Value::Object(files.collect()));
-    sha256_hex(canonical_json(&Value::Object(payload)).as_bytes())
+    canonical_json(&Value::Object(payload))
+}
+
+/// The digest that names a node: SHA-256 of its canonical JSON.
+pub fn node_digest(node: &Node) -> String {
+    sha256_hex(node_json(node).as_bytes())
+}
+
+/// A node's digest and the text stored for it.
+pub fn encode_node(node: &Node) -> (String, String) {
+    let raw = node_json(node);
+    let digest = sha256_hex(raw.as_bytes());
+    let packed = format!("{NODE_ZLIB_PREFIX}{}", BASE64_STANDARD.encode(deflate(raw.as_bytes())));
+    if packed.len() < raw.len() + NODE_PREFIX.len() {
+        (digest, packed)
+    } else {
+        (digest, format!("{NODE_PREFIX}{raw}"))
+    }
 }
 
 /// Python's `json.dumps(value, sort_keys=True, separators=(",", ":"))`.
