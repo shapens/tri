@@ -23,6 +23,14 @@ TRI_CONFORMANCE_NATIVE="$PWD/native/tri-server/tri-server" \
   python3 -m unittest discover -s tests -p test_leak_sweep.py -v
 ```
 
+Changes to the stored format, or to `native/tri-store` (Rust 1.89+), also need the differential tests:
+
+```sh
+(cd native/tri-store && cargo fmt --check && cargo clippy --release -- -D warnings && cargo build --release)
+TRI_CONFORMANCE_STORE="$PWD/native/tri-store/target/release/tri-store" \
+  python3 -m unittest discover -s tests/conformance -t tests -p test_store.py -v
+```
+
 ## Updating Contracts
 
 Whenever a CLI command, schema, route, or diagnostic code changes in `tri/cli.py`, regenerate `contracts/v0/` and include the updated files in your commit:
