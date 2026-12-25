@@ -104,7 +104,9 @@ impl Writer {
 /// Replace a packed database with the SQLite file, under the lock that Python
 /// holds to pack, unpack, and set up a store.
 fn unpack(home: &Path, path: &Path) -> Result<()> {
+    // Windows refuses to lock a file opened only for appending.
     let admin = OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(home.join("tri.sqlite3.admin.lock"))?;
