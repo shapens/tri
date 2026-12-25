@@ -1606,9 +1606,10 @@ class Store:
                 queue_local_write(object_path, data)
             else:
                 stored = write_blob_file(object_path, data)
-        if self.object_store is not None and (inserted or was_purged):
+        if self.object_store is not None and inline_data is None and (inserted or was_purged):
             # Uploaded inside the transaction that commits the row, so a
             # committed blob row always has its content in shared storage.
+            # Inline content is already in the shared metadata row.
             self.share_object(f"blobs/{digest}", stored if stored is not None else object_path.read_bytes())
         if queue_local_write is None:
             self._blob_cache[blob_id] = data
