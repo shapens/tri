@@ -1597,8 +1597,9 @@ class Store:
             if not was_purged:
                 inline_data = row["inline_data"]
             self.conn.execute("UPDATE blobs SET last_referenced_at = ?, purged_at = NULL WHERE id = ?", (now, blob_id))
-            if was_purged and inline_data is not None:
-                self.conn.execute("UPDATE blobs SET inline_data = ? WHERE id = ?", (inline_data, blob_id))
+            if was_purged:
+                # Old stores recorded a path of their own; the content now goes where new blobs do.
+                self.conn.execute("UPDATE blobs SET inline_data = ?, object_path = '' WHERE id = ?", (inline_data, blob_id))
         stored: bytes | None = None
         if inline_data is None and (was_purged or not object_path.exists()):
             object_path.parent.mkdir(parents=True, exist_ok=True)

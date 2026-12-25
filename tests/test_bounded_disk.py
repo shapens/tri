@@ -1644,6 +1644,26 @@ class ReviewFixTests(TriHarness):
         self.assertEqual(wrote, [True])
         self.assertGreaterEqual(result["blobs"], 1)
 
+    def test_purged_blob_from_an_older_layout_can_be_stored_again(self) -> None:
+        from tri.cli import Store, gc_apply
+
+        data = b"recorded its own path " * 40
+        store = Store()
+        try:
+            with store.conn:
+                blob = store.put_blob(data)
+                moved = store.home / "older-layout-blob"
+                Path(blob["object_path"]).rename(moved)
+                store.conn.execute("UPDATE blobs SET object_path = ? WHERE id = ?", (str(moved), blob["id"]))
+            gc_apply(store, retention_days=0, grace_seconds=0)
+            self.assertFalse(moved.exists())
+            with store.conn:
+                store.put_blob(data)
+            store._blob_cache.clear()
+            self.assertEqual(store.read_blob(blob["id"]), data)
+        finally:
+            store.close()
+
     def test_blob_rereferenced_during_mark_survives(self) -> None:
         from tri.cli import Store, gc_apply
 

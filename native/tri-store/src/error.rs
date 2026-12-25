@@ -10,6 +10,10 @@ pub enum Error {
     Purged(String),
     /// Stored bytes do not decode, or do not match their digest.
     Corrupt(String),
+    /// A path that cannot be stored, or would be both a file and a directory.
+    InvalidPath(String),
+    /// A valid request that this layer does not handle.
+    Unsupported(String),
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
 }
@@ -22,6 +26,8 @@ impl Error {
             Error::NotFound(_) => "path_not_found",
             Error::Purged(_) => "content_purged",
             Error::Corrupt(_) => "corrupt",
+            Error::InvalidPath(_) => "invalid_path",
+            Error::Unsupported(_) => "unsupported",
             Error::Io(_) => "io",
             Error::Sqlite(_) => "sqlite",
         }
@@ -34,6 +40,8 @@ impl fmt::Display for Error {
             Error::NotFound(what) => write!(f, "not found: {what}"),
             Error::Purged(what) => write!(f, "removed by garbage collection: {what}"),
             Error::Corrupt(what) => write!(f, "corrupt: {what}"),
+            Error::InvalidPath(what) => write!(f, "invalid path: {what}"),
+            Error::Unsupported(what) => write!(f, "unsupported: {what}"),
             Error::Io(error) => error.fmt(f),
             Error::Sqlite(error) => error.fmt(f),
         }
