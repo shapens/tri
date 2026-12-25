@@ -319,7 +319,7 @@ class RunnerAutoscaleTests(RunnerPoolBase):
         self.assertEqual(result["stopped_because"], "idle", result)
         self.assertEqual(result["peak_workers"], 2)  # never above --max
         self.assertEqual(result["workers"], 0)  # every worker drained back to --min
-        self.assertGreaterEqual(result["drained"], 2)
+        self.assertGreaterEqual(result["drained"], 2, result)
         actions = [item["action"] for item in result["decisions"]]
         self.assertIn("start", actions)
         self.assertIn("drain", actions)
@@ -347,12 +347,67 @@ class FakeProc:
     kill = terminate
 
 
+class WorkerStatusTests(unittest.TestCase):
+    """Windows refuses to replace a file while another process has it open."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="tri-status-")
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def state(self) -> str:
+        return json.loads((self.dir / autoscale.STATUS_FILE).read_text())["state"]
+
+    def test_replace_is_retried_while_the_file_is_open_elsewhere(self) -> None:
+        with mock.patch.object(autoscale.os, "replace", side_effect=[PermissionError(), PermissionError(), None]) as replace:
+            autoscale.write_status(self.dir, "idle")
+            self.assertEqual(replace.call_count, 3)
+
+    def test_a_status_that_cannot_be_written_does_not_stop_the_worker(self) -> None:
+        autoscale.write_status(self.dir, "idle")
+        with mock.patch.object(autoscale.os, "replace", side_effect=PermissionError()), mock.patch.object(autoscale.time, "sleep"):
+            autoscale.write_status(self.dir, "busy")
+        self.assertEqual(self.state(), "idle")
+        self.assertEqual([path.name for path in self.dir.iterdir()], [autoscale.STATUS_FILE])
+
+    def test_writes_survive_a_supervisor_that_keeps_reading(self) -> None:
+        autoscale.write_status(self.dir, "idle")
+        done = threading.Event()
+
+        def read() -> None:
+            while not done.is_set():
+                try:
+                    self.state()
+                except OSError:
+                    pass  # the supervisor treats an unreadable status as starting
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        try:
+            for index in range(300):
+                autoscale.write_status(self.dir, "busy" if index % 2 else "idle")
+        finally:
+            done.set()
+            reader.join()
+
+
 class SupervisorDecisionTests(unittest.TestCase):
     def test_desired_workers_follows_demand_within_bounds(self) -> None:
         self.assertEqual(autoscale.desired_workers(0, 0, minimum=1, maximum=5), 1)
         self.assertEqual(autoscale.desired_workers(3, 1, minimum=0, maximum=5), 4)
         self.assertEqual(autoscale.desired_workers(30, 2, minimum=0, maximum=5), 5)
         self.assertEqual(autoscale.desired_workers(5, 0, minimum=0, maximum=10, jobs_per_runner=2), 3)
+
+    def test_a_worker_that_exits_unasked_is_reported(self) -> None:
+        def spawn(control_dir: Path) -> FakeProc:
+            autoscale.write_status(control_dir, "error")
+            proc = FakeProc()
+            proc.returncode = 1
+            return proc
+
+        result = autoscale.supervise(lambda: {"queued": 1}, minimum=0, maximum=1, interval=0.01, duration=0.1, spawn=spawn)
+        exited = [item for item in result["decisions"] if item["action"] == "exited"]
+        self.assertEqual({(item["exit_status"], item["last_state"]) for item in exited}, {(1, "error")})
 
     def test_supervisor_never_drains_a_busy_worker(self) -> None:
         procs: list[tuple[Path, FakeProc]] = []

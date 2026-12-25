@@ -140,7 +140,15 @@ def write_status(control_dir: Path | None, state: str, **fields: Any) -> None:
     control_dir.mkdir(parents=True, exist_ok=True)
     tmp = control_dir / f".{STATUS_FILE}.{os.getpid()}.tmp"
     tmp.write_text(json.dumps({"state": state, "since": time.time(), "pid": os.getpid(), **fields}))
-    os.replace(tmp, control_dir / STATUS_FILE)
+    # Windows refuses the replace while the supervisor is reading the old file.
+    # Status only guides scaling, so keep the old one rather than stop the worker.
+    for _ in range(50):
+        try:
+            os.replace(tmp, control_dir / STATUS_FILE)
+            return
+        except PermissionError:
+            time.sleep(0.01)
+    tmp.unlink(missing_ok=True)
 
 
 def drain_requested(control_dir: Path | None) -> bool:
@@ -245,6 +253,9 @@ def supervise(
     try:
         while True:
             now = time.time()
+            for worker in workers:
+                if worker.proc.poll() is not None and not worker.draining:
+                    decisions.append({"at": round(now - begin, 3), "action": "exited", "exit_status": worker.proc.returncode, "last_state": worker.status()["state"]})
             workers = [worker for worker in workers if worker.proc.poll() is None]
             if stop.is_set():
                 reason = "signal"
