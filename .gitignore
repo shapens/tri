@@ -9,3 +9,4 @@ __pycache__/
 benchmark-results/
 native/tri-server/tri-server
 native/tri-server/tri-server.exe
+native/tri-store/target/

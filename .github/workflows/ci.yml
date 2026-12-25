@@ -353,3 +353,29 @@ jobs:
       - name: Leak sweep through tri-server
         shell: bash
         run: python -m unittest discover -s tests -p test_leak_sweep.py -v
+
+  native-store:
+    name: tri-store (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      TRI_CONFORMANCE_STORE: ${{ github.workspace }}/native/tri-store/target/release/tri-store${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Format, lint, and build
+        working-directory: native/tri-store
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal -c rustfmt -c clippy --no-self-update
+          cargo +stable fmt --check
+          cargo +stable clippy --release --locked -- -D warnings
+          cargo +stable build --release --locked
+      - name: Differential tests against the Python store
+        shell: bash
+        run: python -m unittest discover -s tests/conformance -t tests -p test_store.py -v

@@ -1,0 +1,19 @@
+[package]
+name = "tri-store"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Rust storage layer for Tri: a read-only view of an existing SQLite store"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+rusqlite = { version = "0.37", features = ["bundled", "serialize"] }
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
